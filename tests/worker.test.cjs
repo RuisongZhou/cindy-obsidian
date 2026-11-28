@@ -570,6 +570,8 @@ test('chat tool calls, card clicks and the vault stay consistent end to end', as
   // Neither the file name nor the new content can add buttons or markup to the card.
   assert.equal(card.html.match(/<button\b/g).length, 2);
   assert.doesNotMatch(card.html, /<img/);
+  // Cindy ticks the card header once the call returns, so the card itself leads with "not run yet".
+  assert.deepEqual(card.html.replace(/<[^>]+>/g, '\n').split('\n').filter(Boolean).slice(0, 2), ['待确认 · 尚未执行', '覆盖这篇笔记？']);
   const id = result.result.structuredContent.confirmationId;
   assert.equal(result.result.structuredContent.status, 'awaiting_confirmation');
   assert.equal(await read(hostile), 'old\n');
@@ -581,6 +583,7 @@ test('chat tool calls, card clicks and the vault stay consistent end to end', as
   await listener({ type: 'event', name: 'card-action', callId: 'call-e2e', actionId: 'obs:ok:' + id, mobilePageId: 'remote-page' });
   assert.equal(await read(hostile), content + '\n');
   assert.match(sent.at(-1).html, /已覆盖笔记/);
+  assert.doesNotMatch(sent.at(-1).html, /待确认|尚未执行/);
 
   sent.length = 0;
   await listener({ type: 'tool-call', tool: 'confirmation_status', args: { confirmationId: id }, callId: 'status' });
@@ -636,7 +639,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.1.4');
+  assert.equal(manifest.version, '1.1.5');
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
   assert.ok(manifest.whenToUse.length > 0 && manifest.whenToUse.length <= 300);
 
@@ -707,6 +710,21 @@ test('partner folders take default destinations only, and reply capture never du
   assert.equal(await request('check_folder', { folder: '../x' }), 'INVALID_FOLDER');
   assert.deepEqual(await request('check_folder', { folder: '伙伴/新目录/' }), { folder: '伙伴/新目录' });
 
+  const defaulted = await request('capture_note', { content: '# 默认位置', settings: { custom_vaults: [vault], inbox_folder: ' 收件/新/ ' } });
+  assert.equal(defaulted.path, '收件/新/默认位置.md');
+  assert.equal((await request('capture_note', { folder: '', content: '# 根目录' })).path, '根目录.md');
+  assert.equal(await request('capture_note', { content: '# 非法设置', settings: { custom_vaults: [vault], inbox_folder: '../x' } }), 'INVALID_FOLDER');
+
+  const resolved = await request('resolve_companion_folders', {
+    companions: [{ id: 'bot-1', name: ' ..a/b:c ' }, { id: 'bot-2', name: '' }, { id: 'bot-3', name: 'Saved' }, { name: 'no id' }],
+    settings: { inbox_folder: 'In', companion_folder_root: '\\Agents\\', companion_folders: { 'bot-3': { folder: ' Mine ' } } },
+  });
+  assert.deepEqual([resolved.root, resolved.inboxFolder], ['Agents', 'In']);
+  assert.deepEqual(resolved.companions.map((item) => [item.id, item.folder, item.custom]),
+    [['bot-1', 'Agents/a-b-c', false], ['bot-2', 'Agents/bot-2', false], ['bot-3', 'Mine', true]]);
+  const rootOff = await request('resolve_companion_folders', { companions: [{ id: 'bot-1', name: 'x' }], settings: { companion_folder_root: '' } });
+  assert.deepEqual([rootOff.companions[0].folder, rootOff.inboxFolder], [null, 'Inbox']);
+
   const outside = path.join(fixture, 'AI 报告.md');
   await fs.writeFile(outside, '---\ntitle: x\n---\n报告正文\n');
   const info = await request('inspect_markdown_file', { file: outside });
@@ -716,6 +734,8 @@ test('partner folders take default destinations only, and reply capture never du
   assert.equal(imported.path, 'Inbox/AI 报告.md');
   assert.equal(await fs.readFile(path.join(vault, imported.path), 'utf8'), '---\ntitle: x\n---\n报告正文\n');
   assert.equal(await fs.readFile(outside, 'utf8'), '---\ntitle: x\n---\n报告正文\n');
+  // An import without a folder still lands in the vault root.
+  assert.equal((await request('import_markdown_file', { file: outside, name: '无目录' })).path, '无目录.md');
   const own = await request('inspect_markdown_file', { file: path.join(vault, imported.path) });
   assert.equal(own.insideVault.name, 'vault');
   assert.equal(await request('import_markdown_file', { file: path.join(vault, imported.path), folder: 'Inbox' }), 'ALREADY_IN_VAULT');
@@ -733,6 +753,8 @@ test('the host-resolved partner sets default folders, and .md opens offer an imp
   const sent = [];
   const forms = [];
   let formAnswer = { ok: true, outcome: 'cancel' };
+  let folderRulesDown = false;
+  const { resolve_companion_folders: resolveFolders } = require('../obsidian-vault/node/tools/vault.cjs');
   const confirms = [];
   let confirmAnswers = [];
   const bots = { 'session-bot': { kind: 'bot', id: 'bot-1', label: '小助手' }, 'session-task': { kind: 'task', id: 'session-task', label: '普通任务' } };
@@ -755,6 +777,10 @@ test('the host-resolved partner sets default folders, and .md opens offer an imp
       node: {
         async request({ method, params }) {
           dispatched.push({ method, params });
+          if (method === 'resolve_companion_folders') {
+            if (folderRulesDown) return { ok: false, message: 'worker unavailable' };
+            return { ok: true, result: await resolveFolders(JSON.parse(JSON.stringify(params))) };
+          }
           if (method === 'check_folder') return { ok: true, result: { folder: params.folder.replace(/\/+$/, '') } };
           if (method === 'inspect_markdown_file') {
             return { ok: true, result: { name: 'r.md', stem: 'r', insideVault: params.file.startsWith('/vault/') ? { id: 'v' } : null, vaults: [{ id: 'v', name: 'Vault' }], defaultVault: 'v', inboxFolder: 'Inbox' } };
@@ -798,11 +824,24 @@ test('the host-resolved partner sets default folders, and .md opens offer an imp
   assert.equal(lastCall('capture_note').params.folder, '伙伴/小助手');
   assert.equal(lastCall('capture_note').params.frontmatter.companion, '小助手');
   await invoke('capture_reply', { content: '# Hi', sessionId: 'session-task', idempotencyKey: 'reply-y' });
-  assert.equal(lastCall('capture_note').params.folder, 'Inbox');
+  // No folder is sent, so the worker applies the inbox setting.
+  assert.equal('folder' in lastCall('capture_note').params, false);
   settings = { ...settings, companion_folder_root: '' };
   await invoke('capture_reply', { content: '# Hi', sessionId: 'session-bot', idempotencyKey: 'reply-z' });
-  assert.equal(lastCall('capture_note').params.folder, 'Inbox');
+  assert.equal('folder' in lastCall('capture_note').params, false);
   settings = { inbox_folder: 'Inbox' };
+
+  // If the folder rules cannot be read, nothing is saved anywhere and the page is told so.
+  folderRulesDown = true;
+  const dispatchedBefore = dispatched.length;
+  await invoke('capture_reply', { content: '# Hi', sessionId: 'session-bot', idempotencyKey: 'reply-down' });
+  assert.equal(results.at(-1).result.structuredContent.writeNotCommitted, true);
+  await invoke('write_note', { path: 'down.md', content: 'x', session_context: { session_id: 'session-bot' } });
+  assert.equal(results.at(-1).result.structuredContent.writeNotCommitted, true);
+  await invoke('set_companion_folder', { companionId: 'bot-1', folder: 'Agents/Down' });
+  assert.equal(settings.companion_folders?.['bot-1'], undefined);
+  assert.deepEqual(dispatched.slice(dispatchedBefore).map((call) => call.method).filter((method) => method !== 'resolve_companion_folders'), ['check_folder']);
+  folderRulesDown = false;
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
   const open = async (file, requestId) => {

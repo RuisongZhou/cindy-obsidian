@@ -2,7 +2,7 @@
 
 `obsidian-vault/` 是可独立打包的源码目录。常规第三方公开市场投稿走 Cindy 客户端，官方源码收录走 GitHub。当前包保留 `/obsidian-capture` 和 `/obsidian-daily`。
 
-发布基线为 **Cindy 0.1.143 或更新版本**，已写入插件清单。桌面集成支持 **Obsidian 1.15.1 或更新版本**。直接读写知识库文件仍可在 Obsidian 关闭时使用。已完成的结果见[验收记录](ACCEPTANCE.md)。
+发布基线为 **Cindy 0.1.146 或更新版本**，已写入插件清单。桌面集成支持 **Obsidian 1.15.1 或更新版本**。直接读写知识库文件仍可在 Obsidian 关闭时使用。已完成的结果见[验收记录](ACCEPTANCE.md)。
 
 ## 第三方公开市场
 

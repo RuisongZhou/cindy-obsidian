@@ -45,6 +45,12 @@ Search your local Obsidian notes, follow wikilinks, update Daily Notes, and save
 
 ## Changelog
 
+### v1.1.5
+
+- Added a **Feedback & Support** section: report problems and ideas through GitHub Issues.
+- Corrected the documented minimum version to Cindy 0.1.146 (the manifest requirement is unchanged).
+- Reorganized the code into modules, with the inbox and partner-folder rules implemented in one place. Tools, permissions and settings are unchanged. If the partner-folder rules cannot be read, the operation reports an error and writes no note.
+
 ### v1.1.4
 
 - Move to trash, whole-note overwrite and whole-board Canvas replacement are now confirmed on a card in the conversation, on the device you are using, instead of a dialog on the vault computer.
@@ -80,4 +86,13 @@ Search your local Obsidian notes, follow wikilinks, update Daily Notes, and save
 - **Note already exists**: Choose another path or switch to an append mode. Your draft stays intact if a save is rejected.
 - **Workbench or `@` completion unavailable**: Verify the plugin is enabled on Cindy desktop and that the vault exists on the computer running the plugin, or invoke it directly with `$obsidian`.
 
-Requires **Cindy 0.1.143 or newer**; desktop integration supports **Obsidian 1.15.1 or newer**.
+Requires **Cindy 0.1.146 or newer**; desktop integration supports **Obsidian 1.15.1 or newer**.
+
+## Feedback & Support
+
+Found a bug or have an idea? Let us know on GitHub:
+
+- Project: [RuisongZhou/cindy-obsidian](https://github.com/RuisongZhou/cindy-obsidian)
+- Report an issue or suggest a feature: [GitHub Issues](https://github.com/RuisongZhou/cindy-obsidian/issues)
+
+Please include the plugin version, your Cindy version and steps to reproduce, and leave out private note content.

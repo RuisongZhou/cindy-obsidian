@@ -72,43 +72,25 @@ function serializeWrite(operation) {
   return result;
 }
 
-const COMPANION_ROOT_DEFAULT = '伙伴';
 const companionCache = new Map();
 let companionLookupDenied = false;
 let openFilePending = false;
 
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-function companionRoot(settings) {
-  const raw = settings.companion_folder_root;
-  return typeof raw === 'string' ? raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : COMPANION_ROOT_DEFAULT;
-}
-
-function folderSegment(name) {
-  return String(name || '')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/[\\/:*?"<>|#^[\]]/g, '-')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[.\s]+/, '')
-    .slice(0, 60)
-    .trim();
-}
-
-function inboxFolder(settings) {
-  const raw = settings.inbox_folder ?? settings.inboxFolder;
-  return (typeof raw === 'string' && raw.trim()) ? raw.trim() : 'Inbox';
-}
-
-// A partner uses its saved folder, otherwise <root>/<partner name>; a blank root turns the default off.
-function companionFolder(companion, settings) {
-  const saved = isPlainObject(settings.companion_folders) ? settings.companion_folders[companion.id] : null;
-  if (isPlainObject(saved) && typeof saved.folder === 'string' && saved.folder.trim()) {
-    return { folder: saved.folder.trim(), custom: true };
+// The worker owns the folder rules (node/lib/companion.cjs). This only reads, and runs before
+// any save, so a failure always means nothing was written to a vault.
+async function resolveCompanionFolders(companions, settings) {
+  let res;
+  try {
+    res = await cindy.node.request({ method: 'resolve_companion_folders', params: { companions, settings }, timeoutMs: 8000 });
+  } catch (err) {
+    res = { ok: false, message: err?.message };
   }
-  const root = companionRoot(settings);
-  const segment = folderSegment(companion.name) || folderSegment(companion.id);
-  return { folder: root && segment ? root + '/' + segment : null, custom: false };
+  if (!res?.ok) {
+    throw Object.assign(new Error(extractWorkerError(res, '无法读取伙伴文件夹设置。').msg), { writeNotCommitted: true });
+  }
+  return res.result;
 }
 
 // The host resolves only a partner's main conversation to that partner; other sessions return null.
@@ -135,21 +117,18 @@ async function companionForSession(sessionId) {
 async function companionContext(sessionId, settings) {
   const companion = await companionForSession(sessionId);
   if (!companion) return null;
-  const { folder } = companionFolder(companion, settings || await getSettings());
+  const { companions: [{ folder }] } = await resolveCompanionFolders([companion], settings || await getSettings());
   return folder ? { id: companion.id, name: companion.name, folder } : null;
 }
 
-async function listCompanions(settings) {
+async function listCompanions() {
   if (companionLookupDenied) return { companions: [], error: 'PERMISSION_DENIED' };
   if (typeof cindy.targets?.list !== 'function') return { companions: [], error: 'UNSUPPORTED' };
   try {
     const { targets } = await cindy.targets.list({ targetKind: 'bot' });
     const companions = (Array.isArray(targets) ? targets : []).slice(0, 100)
       .filter((target) => typeof target?.id === 'string')
-      .map((target) => {
-        const companion = { id: target.id, name: typeof target.label === 'string' ? target.label : '' };
-        return { ...companion, ...companionFolder(companion, settings) };
-      });
+      .map((target) => ({ id: target.id, name: typeof target.label === 'string' ? target.label : '' }));
     return { companions, error: null };
   } catch (err) {
     if (err?.code === 'PERMISSION_DENIED') companionLookupDenied = true;
@@ -308,9 +287,13 @@ const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) =>
 const CARD_MUTED = 'color:var(--text-secondary,#77776f);font-size:12px;';
 const CARD_BUTTON = 'padding:7px 16px;border-radius:8px;font-size:13px;cursor:pointer;border:1px solid var(--border-default,#d9d9d4);background:transparent;color:var(--text-primary,#1a1a1a);';
 
-function cardShell(title, rows) {
+// Cindy ticks the card's header as soon as the tool call returns, before anything has run, so a card
+// that is still waiting says so ahead of everything else.
+const CARD_PENDING_BADGE = '<div style="display:inline-block;margin-bottom:8px;padding:2px 10px;border:2px solid var(--text-primary,#1a1a1a);border-radius:6px;font-size:13px;font-weight:700;">待确认 · 尚未执行</div>';
+
+function cardShell(title, rows, lead = '') {
   return '<div style="padding:14px 16px;font-size:13px;line-height:1.55;color:var(--text-primary,#1a1a1a);overflow-wrap:anywhere;">' +
-    '<div style="font-size:14px;font-weight:600;">' + escapeHtml(title) + '</div>' + rows + '</div>';
+    lead + '<div style="font-size:14px;font-weight:600;">' + escapeHtml(title) + '</div>' + rows + '</div>';
 }
 
 function cardTarget(vaultName, filePath) {
@@ -338,8 +321,8 @@ function confirmationCard(request) {
     '<div style="margin-top:4px;">' + escapeHtml(kind.effect) + '</div>' + detail +
     '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">' +
     button('ok', kind.button, 'font-weight:600;border-color:var(--text-primary,#1a1a1a);') + button('no', '取消') + '</div>' +
-    '<div style="margin-top:8px;' + CARD_MUTED + '">尚未执行。10 分钟内有效。知识库所在电脑：' +
-    escapeHtml(request.executionHost) + '</div>');
+    '<div style="margin-top:8px;' + CARD_MUTED + '">10 分钟内有效。知识库所在电脑：' +
+    escapeHtml(request.executionHost) + '</div>', CARD_PENDING_BADGE);
 }
 
 function outcomeCard(outcome) {
@@ -374,7 +357,7 @@ async function askForConfirmation(callId, tool, args) {
     callId,
     v: 2,
     html: confirmationCard(request),
-    height: tool === 'write_note' ? 300 : 210,
+    height: { write_note: 330, canvas_ops: 255 }[tool] || 230,
   });
   const kind = CONFIRM_CARDS[tool];
   await sendSuccess(callId,
@@ -481,7 +464,11 @@ async function openWithDefaultApp(file) {
 }
 
 async function askToImportMarkdown(file, info, settings) {
-  const { companions } = await listCompanions(settings);
+  const listed = (await listCompanions()).companions;
+  // Without partner folders the dialog still offers the inbox.
+  const companions = listed.length
+    ? await resolveCompanionFolders(listed, settings).then((data) => data.companions, () => [])
+    : [];
   const folderOptions = [{ value: info.inboxFolder, label: '收件箱 · ' + info.inboxFolder }];
   for (const companion of companions) {
     if (companion.folder && !folderOptions.some((option) => option.value === companion.folder)) {
@@ -593,11 +580,13 @@ cindy.onHostMessage(async function (msg) {
   try {
     if (tool === 'companion_folders') {
       const settings = await getSettings(true);
-      const { companions, error } = await listCompanions(settings);
+      const listed = await listCompanions();
+      const { error } = listed;
+      const { root, inboxFolder, companions } = await resolveCompanionFolders(listed.companions, settings);
       const current = await companionContext(args.sessionId, settings);
       await sendSuccess(callId, '已读取 ' + companions.length + ' 位伙伴的专属文件夹。', {
-        root: companionRoot(settings),
-        inboxFolder: inboxFolder(settings),
+        root,
+        inboxFolder,
         companions,
         current,
         error,
@@ -632,14 +621,17 @@ cindy.onHostMessage(async function (msg) {
         }
         folder = checked.result.folder;
       }
-      const next = await serializeWrite(() => patchSettings((settings) => {
+      const change = (settings) => {
         const map = isPlainObject(settings.companion_folders) ? { ...settings.companion_folders } : {};
         if (folder) map[id] = { folder, name: target.label || '' };
         else delete map[id];
         return { companion_folders: map };
-      }));
+      };
       const companion = { id, name: target.label || '' };
-      const result = { ...companion, ...companionFolder(companion, next) };
+      // Work out the resulting folder first, so a failure here leaves the settings untouched.
+      const current = await getSettings(true);
+      const { companions: [result] } = await resolveCompanionFolders([companion], { ...current, ...change(current) });
+      await serializeWrite(() => patchSettings(change));
       await sendSuccess(callId, (result.folder ? '伙伴「' + companion.name + '」的专属文件夹：' + result.folder : '伙伴「' + companion.name + '」不使用专属文件夹。'), { companion: result });
       return;
     }
@@ -653,7 +645,8 @@ cindy.onHostMessage(async function (msg) {
       const companion = await companionContext(args.sessionId, settings);
       const res = await callWorker('capture_note', {
         vault: args.vault,
-        folder: companion?.folder || inboxFolder(settings),
+        // Without a partner folder the worker saves to the inbox.
+        ...(companion ? { folder: companion.folder } : {}),
         title: args.title,
         content: args.content,
         frontmatter: { source: 'Cindy', created: localTimestamp(), ...(companion ? { companion: companion.name } : {}) },
@@ -881,6 +874,7 @@ cindy.onHostMessage(async function (msg) {
 
     await sendToolError(callId, '未知工具调用: ' + tool, 'UNKNOWN_TOOL');
   } catch (err) {
-    await sendToolError(callId, err && err.message ? err.message : '插件内部执行异常。', 'INTERNAL_PLUGIN_ERROR');
+    await sendToolError(callId, err && err.message ? err.message : '插件内部执行异常。', 'INTERNAL_PLUGIN_ERROR',
+      Boolean(err?.writeNotCommitted));
   }
 });
