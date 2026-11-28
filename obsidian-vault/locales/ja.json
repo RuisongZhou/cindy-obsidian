@@ -1,6 +1,6 @@
 {
   "name": "Obsidian ボールト",
-  "description": "Obsidian を起動せず API キーも不要で、Cindy からローカルのノートを直接読み書きできます。検索・引用、リンク探索、デイリーノート記録、会話の保存、Canvas 編集に対応します。",
+  "description": "Cindy でローカルの Obsidian ノートを操作。検索・引用、リンク探索、デイリーノート、会話の保存、Canvas 編集に対応します。",
   "whenToUse": "ローカルの Obsidian ボールトでフォルダー一覧、ノート検索・閲覧、作成・編集・文字列置換・ゴミ箱移動、タグやフロントマター管理、デイリーノート記録、リンク・孤立ノート分析、Canvas 編集、またはワークベンチや Obsidian アプリ起動を行うときに使用します。",
   "tools": {
     "vault_status": {

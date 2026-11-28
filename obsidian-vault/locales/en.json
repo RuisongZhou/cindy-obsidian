@@ -1,6 +1,6 @@
 {
   "name": "Obsidian Vault",
-  "description": "Read and write your local Obsidian vaults directly in Cindy—no open Obsidian app or API key needed. Search and cite notes, explore links, update Daily Notes, save conversations, and edit Canvas boards.",
+  "description": "Work with local Obsidian notes in Cindy: search, cite, follow links, keep Daily Notes, save chats and edit Canvas boards.",
   "whenToUse": "Use when the user wants to browse folders, search, read, create, edit, replace text in, or move local Obsidian notes to trash, manage tags or frontmatter properties, read or update Daily Notes, analyze wikilinks/backlinks/orphans, edit Canvas boards, or open the Obsidian workbench or desktop app.",
   "tools": {
     "vault_status": {

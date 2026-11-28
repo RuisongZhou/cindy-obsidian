@@ -1,6 +1,6 @@
 {
   "name": "Obsidian 知识库",
-  "description": "无需打开 Obsidian 或配置 API Key，在 Cindy 中直接读写本机笔记。支持搜索和引用笔记、浏览双链图谱、记录今日日记、保存对话结论，以及编辑 Canvas 白板。",
+  "description": "在 Cindy 中读写本机 Obsidian 笔记：搜索引用、浏览双链、记录日记、保存对话和编辑白板。",
   "whenToUse": "用户想在本机 Obsidian 知识库（Vault）中浏览目录、搜索或阅读笔记、创建/编辑/替换/移入回收站笔记、管理标签或 Frontmatter 属性、读写每日日记（Daily Note）、分析双链与孤立笔记、编辑 Canvas 白板，或打开知识库工作台与桌面端 Obsidian 时找我",
   "tools": {
     "vault_status": {
