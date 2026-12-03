@@ -911,13 +911,6 @@ label.field { display: block; margin-bottom: 10px; font-size: 12px; color: var(-
 label.field input, label.field textarea, label.field select { display: block; margin-top: 4px; color: var(--fg); }
 .action-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .help { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-bottom: 8px; }
-.card {
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 12px;
-  margin-bottom: 10px;
-}
-.confirm-box p { font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #status {
   font-size: 12px;
   color: var(--muted);
@@ -951,7 +944,7 @@ label.field input, label.field textarea, label.field select { display: block; ma
 .vault-pick select:focus { box-shadow: none; }
 .settings {
   margin: 0 0 12px; padding: 10px 12px;
-  border: 1px solid var(--line); border-radius: 12px; background: var(--bg2);
+  border: 1px solid var(--line); border-radius: 14px; background: var(--bg2);
 }
 .settings .card { background: var(--bg); }
 .settings details { border-top: 1px solid var(--line); padding: 8px 0 2px; margin-top: 8px; }
@@ -1107,7 +1100,6 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
 #doc .cm-callout-head { font-weight: 600; }
 #doc .cm-callout-marker { margin-right: .35em; text-transform: capitalize; opacity: .8; }
 #doc .cm-picture-note { margin: 4px 0; padding: 5px 10px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-size: .92em; }
-.notice { margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg2); font-size: 12.5px; }
 .btn-ghost.small { padding: 2px 6px; font-size: 11.5px; gap: 3px; }
 .btn-ghost.small .i { width: 13px; height: 13px; }
 
@@ -1127,7 +1119,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
 .tree-new input { flex: 1; padding: 4px 8px; font-size: 12.5px; }
 
 /* Capture / daily / empty */
-.empty-state { text-align: center; padding: 28px 14px; color: var(--muted); }
+.empty-state { text-align: center; padding: 28px 14px; margin-top: 8px; color: var(--muted); border: 1px dashed var(--line); border-radius: 14px; }
 .empty-state .reader-title { color: var(--fg); font-size: 15px; margin-bottom: 6px; }
 .daily-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .daily-head > svg { color: var(--muted); }
@@ -1289,6 +1281,38 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
 #add-by-path .card { margin: 8px 0 0; }
 .confirm-box p { margin: 0; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .hidden { display: none !important; }
+
+/* Cards: one shape everywhere, shared with the chat cards. Rounded, an optional tone bar on top,
+   a bold title with a status dot, and inset boxes for the file being acted on. */
+:root { --ok: #2f9e6b; --warn: #d9822b; --danger: #d64545; }
+.card, .notice {
+  position: relative; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--bg);
+  font-size: 12.5px; line-height: 1.55;
+}
+.card { padding: 14px 16px 16px; margin-bottom: 12px; }
+.notice { margin: 12px 0 0; padding: 12px 14px 14px; background: var(--bg2); }
+.card[data-tone], .notice[data-tone] { --tone: var(--line); padding-top: 18px; }
+.card[data-tone="ok"], .notice[data-tone="ok"] { --tone: var(--ok); }
+.card[data-tone="warn"], .notice[data-tone="warn"] { --tone: var(--warn); }
+.card[data-tone="danger"], .notice[data-tone="danger"] { --tone: var(--danger); }
+.card[data-tone]::before, .notice[data-tone]::before {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 4px; background: var(--tone);
+}
+.card-head { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.card-head::before { content: ''; flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--tone, var(--muted)); }
+.card-title { margin: 0; font-size: 14.5px; line-height: 1.35; font-weight: 700; overflow-wrap: anywhere; }
+.card p, .notice p { overflow-wrap: anywhere; }
+.confirm-box p { white-space: pre-wrap; }
+#saved-path, #recovery-target {
+  margin: 0 0 10px; padding: 8px 12px; max-height: 72px; overflow: auto;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--hover);
+  color: var(--fg); font: 12px/1.55 var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); word-break: break-all;
+}
+.card .action-bar, .notice .action-bar { margin-top: 12px; }
+.card button, .notice button { min-height: 32px; padding: 6px 14px; border-radius: 9px; font-weight: 600; }
+.card .companion-row button { min-height: 30px; padding: 4px 10px; font-weight: 500; }
+#status { border-radius: 10px; }
 </style>
 </head>
 <body>
@@ -1335,7 +1359,8 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
       </label>
       <div class="action-bar"><button id="btn-check-path" type="submit" disabled data-en="Check folder">检查路径</button></div>
     </form>
-    <div id="path-confirm" class="card confirm-box hidden">
+    <div id="path-confirm" class="card confirm-box hidden" data-tone="warn">
+      <div class="card-head"><h3 class="card-title" data-en="Add this vault?">添加这个知识库？</h3></div>
       <p id="path-confirm-text" role="status"></p>
       <div class="action-bar">
         <button id="btn-path-confirm" class="btn-primary" type="button" data-en="Add this vault">确认添加</button>
@@ -1359,7 +1384,8 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
       </label>
       <button id="btn-save-policy" type="submit" data-en="Save write rules">保存规则</button>
     </form>
-    <div id="policy-confirm" class="card confirm-box hidden">
+    <div id="policy-confirm" class="card confirm-box hidden" data-tone="warn">
+      <div class="card-head"><h3 class="card-title" data-en="Save these write rules?">保存这组写入规则？</h3></div>
       <p id="policy-confirm-text" role="status"></p>
       <div class="action-bar">
         <button id="btn-policy-confirm" class="btn-primary" type="button" data-en="Confirm and save">确认保存</button>
@@ -1377,7 +1403,8 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
 </section>
 
 <p id="status" role="status">正在连接 Cindy…</p>
-<section id="write-recovery" class="card hidden">
+<section id="write-recovery" class="card hidden" data-tone="warn">
+  <div class="card-head"><h3 class="card-title" data-en="Save result needs checking">保存结果待核对</h3></div>
   <p id="recovery-target" class="help"></p>
   <p id="recovery-status" class="help" role="status"></p>
   <div class="action-bar">
@@ -1439,8 +1466,9 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
       <h1 id="prev-title" class="reader-title"></h1>
       <div id="prev-tags" class="tag-list"></div>
       <div id="prev-links" class="meta-line"></div>
-      <div id="doc-notice" class="notice hidden" role="status"></div>
-      <div id="edit-conflict" class="notice hidden" role="alert">
+      <div id="doc-notice" class="notice hidden" data-tone="warn" role="status"></div>
+      <div id="edit-conflict" class="notice hidden" data-tone="warn" role="alert">
+        <div class="card-head"><h3 class="card-title" data-en="This note was changed elsewhere">这篇笔记在别处被改动了</h3></div>
         <p data-en="This note was changed elsewhere on the same lines you edited, so your changes have not been saved.">这篇笔记在你改的同一处也被其他程序改动了，你的修改还没有保存。</p>
         <div class="action-bar">
           <button id="btn-keep-mine" type="button" data-en="Keep mine and save">保留我的并保存</button>
@@ -1457,7 +1485,8 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
 </section>
 
 <section id="panel-capture" class="hidden">
-  <div id="save-receipt" class="card hidden">
+  <div id="save-receipt" class="card hidden" data-tone="ok">
+    <div class="card-head"><h3 class="card-title" data-en="Saved to the vault">已保存到知识库</h3></div>
     <p id="saved-path" class="help"></p>
     <div class="action-bar">
       <button id="btn-view-saved" type="button" data-en="View saved note">查看已保存的笔记</button>

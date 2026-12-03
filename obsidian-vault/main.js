@@ -379,62 +379,101 @@ const settlingConfirmations = new Set();
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
-const CARD_MUTED = 'color:var(--text-secondary,#77776f);font-size:12px;';
-const CARD_BUTTON = 'padding:7px 16px;border-radius:8px;font-size:13px;cursor:pointer;border:1px solid var(--border-default,#d9d9d4);background:transparent;color:var(--text-primary,#1a1a1a);';
+// Chat cards are plain HTML and CSS in a ~460px column: no script, svg or !important. Colors that carry
+// meaning (risk, outcome) are fixed so they read in light and dark; surfaces follow the host theme.
+const CARD_TONES = {
+  danger: { accent: '#d64545', tint: 'rgba(214,69,69,0.13)' },
+  warning: { accent: '#d9822b', tint: 'rgba(217,130,43,0.14)' },
+  success: { accent: '#2f9e6b', tint: 'rgba(47,158,107,0.14)' },
+  neutral: { accent: '#8a8a85', tint: 'rgba(138,138,133,0.16)' },
+};
+const CARD_BORDER = '1px solid var(--border-default,#e4e4e0)';
+const CARD_INSET = 'background:rgba(127,127,127,0.08);border:' + CARD_BORDER + ';border-radius:10px;';
+const CARD_MUTED = 'color:var(--text-secondary,#77776f);font-size:12px;line-height:1.5;';
+const CARD_MONO = 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;';
+const CARD_BUTTON = 'flex:1 1 120px;min-height:36px;padding:8px 16px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;';
+
+const cardDot = (accent, size = 8) => '<span style="display:inline-block;flex:none;width:' + size + 'px;height:' + size +
+  'px;border-radius:50%;background:' + accent + ';"></span>';
 
 // Cindy ticks the card's header as soon as the tool call returns, before anything has run, so a card
 // that is still waiting says so ahead of everything else.
-const CARD_PENDING_BADGE = '<div style="display:inline-block;margin-bottom:8px;padding:2px 10px;border:2px solid var(--text-primary,#1a1a1a);border-radius:6px;font-size:13px;font-weight:700;">待确认 · 尚未执行</div>';
+const CARD_PENDING_BADGE = '<div style="display:inline-flex;align-items:center;gap:7px;margin-bottom:10px;padding:3px 11px 3px 9px;' +
+  'border-radius:999px;background:' + CARD_TONES.warning.tint + ';color:' + CARD_TONES.warning.accent + ';font-size:12px;font-weight:700;">' +
+  cardDot(CARD_TONES.warning.accent, 7) + '<span>待确认 · 尚未执行</span></div>';
 
-function cardShell(title, rows, lead = '') {
-  return '<div style="padding:14px 16px;font-size:13px;line-height:1.55;color:var(--text-primary,#1a1a1a);overflow-wrap:anywhere;">' +
-    lead + '<div style="font-size:14px;font-weight:600;">' + escapeHtml(title) + '</div>' + rows + '</div>';
+function cardShell(title, rows, { tone = 'neutral', lead = '', dot = false } = {}) {
+  const { accent } = CARD_TONES[tone];
+  return '<div style="overflow:hidden;border:' + CARD_BORDER + ';border-radius:14px;font-size:13px;line-height:1.55;' +
+    'color:var(--text-primary,#1a1a1a);overflow-wrap:anywhere;">' +
+    '<div style="height:4px;background:' + accent + ';"></div>' +
+    '<div style="padding:14px 16px 16px;">' + lead +
+    '<div style="display:flex;align-items:center;gap:8px;font-size:16px;font-weight:700;line-height:1.35;">' +
+    (dot ? cardDot(accent, 10) : '') + '<span>' + escapeHtml(title) + '</span></div>' + rows + '</div></div>';
+}
+
+function cardRow(label, valueHtml) {
+  return '<div style="display:flex;align-items:baseline;gap:10px;margin-top:4px;">' +
+    '<span style="flex:none;width:44px;' + CARD_MUTED + '">' + label + '</span>' + valueHtml + '</div>';
 }
 
 function cardTarget(vaultName, filePath) {
-  return '<div style="margin-top:6px;">知识库「' + escapeHtml(vaultName) + '」</div>' +
-    '<div><code>' + escapeHtml(filePath) + '</code></div>';
+  return '<div style="margin-top:12px;padding:9px 12px;' + CARD_INSET + '">' +
+    cardRow('知识库', '<span style="min-width:0;font-weight:600;">' + escapeHtml(vaultName) + '</span>').replace('margin-top:4px;', 'margin-top:0;') +
+    cardRow('文件', '<code style="flex:1;min-width:0;max-height:54px;overflow:auto;word-break:break-all;' + CARD_MONO + '">' +
+      escapeHtml(filePath) + '</code>') + '</div>';
 }
+
+const cardChip = (text) => '<span style="padding:3px 10px;border-radius:999px;' + CARD_INSET + 'font-size:12px;font-weight:600;">' +
+  escapeHtml(text) + '</span>';
 
 function confirmationCard(request) {
   const kind = CONFIRM_CARDS[request.tool];
   const preview = request.preview || {};
   let detail = '';
   if (request.tool === 'write_note') {
-    detail = '<div style="margin-top:6px;' + CARD_MUTED + '">新内容 ' + escapeHtml(preview.chars) + ' 字' +
-      (preview.excerpt ? '，开头如下：' : '（空白）') + '</div>' +
-      (preview.excerpt ? '<pre style="margin:4px 0 0;max-height:96px;overflow:hidden;white-space:pre-wrap;font-size:12px;">' +
+    // A fixed-height box that scrolls, so a long excerpt never stretches the card.
+    detail = '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:12px;">' +
+      '<span style="font-weight:600;">新内容 · ' + escapeHtml(preview.chars) + ' 字</span>' +
+      '<span style="' + CARD_MUTED + '">' + (preview.excerpt ? '开头预览' : '空白') + '</span></div>' +
+      (preview.excerpt ? '<pre style="margin:6px 0 0;padding:8px 10px;max-height:108px;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
+        CARD_INSET + CARD_MONO + 'line-height:1.55;">' +
         escapeHtml(preview.excerpt) + (preview.chars > preview.excerpt.length ? '…' : '') + '</pre>' : '');
   } else if (request.tool === 'canvas_ops') {
-    detail = '<div style="margin-top:6px;' + CARD_MUTED + '">新白板：' + escapeHtml(preview.nodes) + ' 个节点，' +
-      escapeHtml(preview.edges) + ' 条连线</div>';
+    detail = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:12px;">' +
+      '<span style="' + CARD_MUTED + '">新白板</span>' +
+      cardChip(preview.nodes + ' 个节点') + cardChip(preview.edges + ' 条连线') + '</div>';
   }
-  const button = (verb, label, extra) => '<button data-ghost-action="obs:' + verb + ':' + escapeHtml(request.confirmationId) +
+  const button = (verb, label, style) => '<button data-ghost-action="obs:' + verb + ':' + escapeHtml(request.confirmationId) +
     '" aria-label="' + escapeHtml(label) + '"' + (verb === 'ok' ? ' data-ghost-primary=""' : '') +
-    ' style="' + CARD_BUTTON + (extra || '') + '">' + escapeHtml(label) + '</button>';
-  return cardShell(kind.title, cardTarget(request.vault.name, request.path) +
-    '<div style="margin-top:4px;">' + escapeHtml(kind.effect) + '</div>' + detail +
-    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">' +
-    button('ok', kind.button, 'font-weight:600;border-color:var(--text-primary,#1a1a1a);') + button('no', '取消') + '</div>' +
-    '<div style="margin-top:8px;' + CARD_MUTED + '">10 分钟内有效。知识库所在电脑：' +
-    escapeHtml(request.executionHost) + '</div>', CARD_PENDING_BADGE);
+    ' style="' + CARD_BUTTON + style + '">' + escapeHtml(label) + '</button>';
+  const { accent } = CARD_TONES.danger;
+  return cardShell(kind.title,
+    '<div style="margin-top:2px;' + CARD_MUTED + '">' + escapeHtml(kind.effect) + '</div>' +
+    cardTarget(request.vault.name, request.path) + detail +
+    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;">' +
+    button('ok', kind.button, 'border:1px solid ' + accent + ';background:' + accent + ';color:#fff;') +
+    button('no', '取消', 'border:' + CARD_BORDER + ';background:transparent;color:var(--text-primary,#1a1a1a);') + '</div>' +
+    '<div style="margin-top:10px;' + CARD_MUTED + '">10 分钟内有效 · 在「' + escapeHtml(request.executionHost) + '」上执行</div>',
+    { tone: 'warning', lead: CARD_PENDING_BADGE });
 }
 
 function outcomeCard(outcome) {
   const kind = CONFIRM_CARDS[outcome.tool];
   const result = outcome.result || {};
   const views = {
-    done: [kind?.done || '已完成', result.trashFile ? '回收站中的文件：' + result.trashFile
+    done: ['success', kind?.done || '已完成', result.trashFile ? '回收站中的文件：' + result.trashFile
       : (result.nodeCount !== undefined ? result.nodeCount + ' 个节点，' + result.edgeCount + ' 条连线' : '')],
-    cancelled: ['已取消', '没有做任何修改。'],
-    expired: ['确认已过期', '没有做任何修改。需要的话，请让 Cindy 重新发起。'],
-    failed: ['没有执行', outcome.message || '请让 Cindy 重新发起。'],
-    unconfirmed: ['结果未确认', '请在知识库中核对目标文件，再决定是否重试。'],
-    missing: ['确认已失效', '找不到这个待确认的操作。需要的话，请让 Cindy 重新发起。'],
+    cancelled: ['neutral', '已取消', '没有做任何修改。'],
+    expired: ['neutral', '确认已过期', '没有做任何修改。需要的话，请让 Cindy 重新发起。'],
+    failed: ['danger', '没有执行', outcome.message || '请让 Cindy 重新发起。'],
+    unconfirmed: ['warning', '结果未确认', '请在知识库中核对目标文件，再决定是否重试。'],
+    missing: ['neutral', '确认已失效', '找不到这个待确认的操作。需要的话，请让 Cindy 重新发起。'],
   };
-  const [title, detail] = views[outcome.state] || views.unconfirmed;
+  const [tone, title, detail] = views[outcome.state] || views.unconfirmed;
   return cardShell(title, (outcome.path ? cardTarget(outcome.vaultName, outcome.path) : '') +
-    (detail ? '<div style="margin-top:6px;' + CARD_MUTED + '">' + escapeHtml(detail) + '</div>' : ''));
+    (detail ? '<div style="margin-top:10px;max-height:72px;overflow:auto;' + CARD_MUTED + '">' + escapeHtml(detail) + '</div>' : ''),
+  { tone, dot: true });
 }
 
 // Returns { asked: true } once the tool result is sent, or the checked target when nothing needs asking.
@@ -452,7 +491,7 @@ async function askForConfirmation(callId, tool, args) {
     callId,
     v: 2,
     html: confirmationCard(request),
-    height: { write_note: 330, canvas_ops: 255 }[tool] || 230,
+    height: { write_note: 430, canvas_ops: 330 }[tool] || 290,
   });
   const kind = CONFIRM_CARDS[tool];
   await sendSuccess(callId,
@@ -503,7 +542,7 @@ async function handleCardAction(msg) {
       v: 2,
       state: 'done',
       html: outcomeCard(outcome),
-      height: 120,
+      height: 170,
     });
   } finally {
     settlingConfirmations.delete(confirmationId);

@@ -8,7 +8,7 @@ const fields = [
 let baseline = null;
 let chinese = true;
 const ui = (zh, en) => chinese ? zh : en;
-const message = (value) => { $('#msg').textContent = value; };
+const message = (value, tone = '') => { $('#msg').textContent = value; $('#msg').dataset.tone = tone; };
 
 async function readSettings() {
   const response = await fetch('/kv');
@@ -53,7 +53,7 @@ async function load() {
     $('#fields').disabled = false;
     message('');
   } catch {
-    message(ui('读取设置失败，请重试。', 'Could not read preferences. Try again.'));
+    message(ui('读取设置失败，请重试。', 'Could not read preferences. Try again.'), 'danger');
     $('#retry').hidden = false;
   }
   updateSaveButton();
@@ -78,7 +78,7 @@ $('#preferences').onsubmit = async (event) => {
   for (const key of ['inbox_folder', 'daily_folder']) {
     const value = nextValues[key];
     if (/^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:$|[/\\])/.test(value)) {
-      message(ui('收件箱和日记目录须使用库内相对路径。', 'Use vault-relative paths for the inbox and daily note folders.'));
+      message(ui('收件箱和日记目录须使用库内相对路径。', 'Use vault-relative paths for the inbox and daily note folders.'), 'danger');
       $('#' + key).focus();
       return;
     }
@@ -103,9 +103,9 @@ $('#preferences').onsubmit = async (event) => {
       // Other views can reload settings on their next request.
     }
     applySettings(latest);
-    message(ui('已保存。', 'Preferences saved.'));
+    message(ui('已保存。', 'Preferences saved.'), 'ok');
   } catch {
-    message(ui('保存失败，已保留输入，请重试。', 'Could not save. Your edits are still here. Try again.'));
+    message(ui('保存失败，已保留输入，请重试。', 'Could not save. Your edits are still here. Try again.'), 'danger');
   } finally {
     if (baseline) $('#fields').disabled = false;
     updateSaveButton();

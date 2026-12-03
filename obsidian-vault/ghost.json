@@ -17,7 +17,7 @@
     "ko": "locales/ko.json"
   },
   "version": "1.1.7",
-  "releaseNotes": "新增本机工作台：目录和笔记经同源通道读取，首屏一次拿到知识库状态和根目录。现有 Obsidian 知识库入口继续用于任务和远程页面。",
+  "releaseNotes": "新增本机工作台：目录和笔记经同源通道读取，首屏一次拿到知识库状态和根目录。现有 Obsidian 知识库入口继续用于任务和远程页面。统一了对话确认卡、工作台卡片和设置页的样式，状态和目标文件一目了然。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
