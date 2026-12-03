@@ -330,8 +330,8 @@ function summarizeResult(tool, data) {
   }
 }
 
-function sendSuccess(callId, summaryText, data) {
-  return cindy.send({
+function sendSuccess(callId, summaryText, data, send = (message) => cindy.send(message)) {
+  return send({
     type: 'tool-result',
     callId,
     ok: true,
@@ -342,8 +342,8 @@ function sendSuccess(callId, summaryText, data) {
   });
 }
 
-function sendToolError(callId, message, errorCode = 'OBSIDIAN_ERROR', writeNotCommitted = false) {
-  return cindy.send({
+function sendToolError(callId, message, errorCode = 'OBSIDIAN_ERROR', writeNotCommitted = false, send = (payload) => cindy.send(payload)) {
+  return send({
     type: 'tool-result',
     callId,
     ok: true,
@@ -530,7 +530,7 @@ async function confirmWithRetry(spec) {
   return answer;
 }
 
-async function registerVault(callId, picked) {
+async function registerVault(callId, picked, reply = sendSuccess) {
   const latest = await getSettings(true);
   const prevList = Array.isArray(latest.custom_vaults)
     ? [...latest.custom_vaults]
@@ -546,7 +546,7 @@ async function registerVault(callId, picked) {
   }));
   const statusRes = await callWorker('vault_status', { vault: picked.path, refresh: true }, callId);
   const data = statusRes.ok ? statusRes.result : { picked, scanWarning: statusRes.message };
-  await sendSuccess(callId, '已添加并切换默认知识库为：' + (picked.name || picked.path), data);
+  await reply(callId, '已添加并切换默认知识库为：' + (picked.name || picked.path), data);
 }
 
 async function openWithDefaultApp(file) {
@@ -657,7 +657,9 @@ async function handleOpenFile(msg) {
   }
 }
 
-cindy.onHostMessage(async function (msg) {
+async function handleHostMessage(msg, send) {
+  const replySuccess = (id, summary, data) => sendSuccess(id, summary, data, send);
+  const replyError = (id, message, code, writeNotCommitted) => sendToolError(id, message, code, writeNotCommitted, send);
   if (msg?.type === 'event' && msg.name === 'card-action') {
     await handleCardAction(msg).catch(() => {});
     return;
@@ -679,7 +681,7 @@ cindy.onHostMessage(async function (msg) {
       const { error } = listed;
       const { root, inboxFolder, companions } = await resolveCompanionFolders(listed.companions, settings);
       const current = await companionContext(args.sessionId, settings);
-      await sendSuccess(callId, '已读取 ' + companions.length + ' 位伙伴的专属文件夹。', {
+      await replySuccess(callId, '已读取 ' + companions.length + ' 位伙伴的专属文件夹。', {
         root,
         inboxFolder,
         companions,
@@ -692,18 +694,18 @@ cindy.onHostMessage(async function (msg) {
     if (tool === 'set_companion_folder') {
       const id = args.companionId;
       if (typeof id !== 'string' || !id || id.length > 200) {
-        await sendToolError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
+        await replyError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
         return;
       }
       if (typeof cindy.targets?.resolve !== 'function') {
-        await sendToolError(callId, '当前 Cindy 版本无法查询伙伴。', 'UNSUPPORTED');
+        await replyError(callId, '当前 Cindy 版本无法查询伙伴。', 'UNSUPPORTED');
         return;
       }
       let target;
       try {
         target = await cindy.targets.resolve({ target: { kind: 'bot', id } });
       } catch (err) {
-        await sendToolError(callId, '找不到这位伙伴，或伙伴已停用。', err?.code || 'TARGET_UNAVAILABLE');
+        await replyError(callId, '找不到这位伙伴，或伙伴已停用。', err?.code || 'TARGET_UNAVAILABLE');
         return;
       }
       let folder = null;
@@ -711,7 +713,7 @@ cindy.onHostMessage(async function (msg) {
         const checked = await callWorker('check_folder', { folder: args.folder }, callId);
         if (!checked.ok) {
           const error = extractWorkerError(checked, '目录无效。');
-          await sendToolError(callId, error.msg, error.code);
+          await replyError(callId, error.msg, error.code);
           return;
         }
         folder = checked.result.folder;
@@ -727,13 +729,13 @@ cindy.onHostMessage(async function (msg) {
       const current = await getSettings(true);
       const { companions: [result] } = await resolveCompanionFolders([companion], { ...current, ...change(current) });
       await serializeWrite(() => patchSettings(change));
-      await sendSuccess(callId, (result.folder ? '伙伴「' + companion.name + '」的专属文件夹：' + result.folder : '伙伴「' + companion.name + '」不使用专属文件夹。'), { companion: result });
+      await replySuccess(callId, (result.folder ? '伙伴「' + companion.name + '」的专属文件夹：' + result.folder : '伙伴「' + companion.name + '」不使用专属文件夹。'), { companion: result });
       return;
     }
 
     if (tool === 'capture_reply') {
       if (typeof args.content !== 'string' || !args.content.trim()) {
-        await sendToolError(callId, '这条回复还没有可保存的正文。', 'EMPTY_CONTENT', true);
+        await replyError(callId, '这条回复还没有可保存的正文。', 'EMPTY_CONTENT', true);
         return;
       }
       const settings = await getSettings(true, true);
@@ -749,10 +751,10 @@ cindy.onHostMessage(async function (msg) {
       }, callId);
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '保存失败。');
-        await sendToolError(callId, errText, code, Boolean(res.data?.errorCode && code !== 'WRITE_OUTCOME_UNKNOWN'));
+        await replyError(callId, errText, code, Boolean(res.data?.errorCode && code !== 'WRITE_OUTCOME_UNKNOWN'));
         return;
       }
-      await sendSuccess(callId, '已保存到 ' + res.result.path + '。', { ...res.result, companion });
+      await replySuccess(callId, '已保存到 ' + res.result.path + '。', { ...res.result, companion });
       return;
     }
 
@@ -770,7 +772,7 @@ cindy.onHostMessage(async function (msg) {
         }
       }
       const companions = listed.companions.map((item) => ({ ...item, status: state.get(item.id)?.status || '' }));
-      await sendSuccess(callId, '已找到 ' + companions.length + ' 位可对话的伙伴。', { companions, current, canRead, error: listed.error });
+      await replySuccess(callId, '已找到 ' + companions.length + ' 位可对话的伙伴。', { companions, current, canRead, error: listed.error });
       return;
     }
 
@@ -779,30 +781,30 @@ cindy.onHostMessage(async function (msg) {
       const question = typeof args.question === 'string' ? args.question.trim() : '';
       const quote = typeof args.quote === 'string' ? args.quote.trim() : '';
       if (typeof id !== 'string' || !id || id.length > 200) {
-        await sendToolError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
+        await replyError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
         return;
       }
       if (typeof args.requestKey !== 'string' || args.requestKey.length < 8 || args.requestKey.length > 128) {
-        await sendToolError(callId, '缺少有效的请求编号，请重新发送。', 'INVALID_REQUEST_KEY');
+        await replyError(callId, '缺少有效的请求编号，请重新发送。', 'INVALID_REQUEST_KEY');
         return;
       }
       if (question.length > CHAT_QUESTION_MAX || quote.length > CHAT_QUOTE_MAX) {
-        await sendToolError(callId, '内容太长：问题不超过 ' + CHAT_QUESTION_MAX + ' 字，选中的文字不超过 ' + CHAT_QUOTE_MAX + ' 字。', 'CONTENT_TOO_LONG');
+        await replyError(callId, '内容太长：问题不超过 ' + CHAT_QUESTION_MAX + ' 字，选中的文字不超过 ' + CHAT_QUOTE_MAX + ' 字。', 'CONTENT_TOO_LONG');
         return;
       }
       if (!question && !quote && !args.notePath) {
-        await sendToolError(callId, '请输入问题或选中一段文字。', 'EMPTY_MESSAGE');
+        await replyError(callId, '请输入问题或选中一段文字。', 'EMPTY_MESSAGE');
         return;
       }
       if (typeof cindy.targets?.send !== 'function' || typeof cindy.targets?.resolve !== 'function') {
-        await sendToolError(callId, '当前 Cindy 版本不支持向伙伴发消息，请更新 Cindy。', 'UNSUPPORTED');
+        await replyError(callId, '当前 Cindy 版本不支持向伙伴发消息，请更新 Cindy。', 'UNSUPPORTED');
         return;
       }
       let target;
       try {
         target = await cindy.targets.resolve({ target: { kind: 'bot', id } });
       } catch (err) {
-        await sendToolError(callId, CHAT_ERRORS[err?.code] || CHAT_ERRORS.TARGET_UNAVAILABLE, err?.code || 'TARGET_UNAVAILABLE');
+        await replyError(callId, CHAT_ERRORS[err?.code] || CHAT_ERRORS.TARGET_UNAVAILABLE, err?.code || 'TARGET_UNAVAILABLE');
         return;
       }
       const message = buildPartnerMessage({
@@ -824,7 +826,7 @@ cindy.onHostMessage(async function (msg) {
           text: sentText,
           ...(withContext && message.context ? { context: message.context } : {}),
         });
-        await sendSuccess(callId, '已发给「' + (target.label || '伙伴') + '」。', {
+        await replySuccess(callId, '已发给「' + (target.label || '伙伴') + '」。', {
           accepted: receipt?.accepted !== false,
           taskId: receipt?.taskId,
           delivery: receipt?.delivery,
@@ -833,35 +835,35 @@ cindy.onHostMessage(async function (msg) {
           companion: { id, name: target.label || '' },
         });
       } catch (err) {
-        await sendToolError(callId, CHAT_ERRORS[err?.code] || '没能发送给伙伴，请稍后再试。', err?.code || 'SEND_FAILED');
+        await replyError(callId, CHAT_ERRORS[err?.code] || '没能发送给伙伴，请稍后再试。', err?.code || 'SEND_FAILED');
       }
       return;
     }
 
     if (tool === 'companion_reply') {
       if (typeof args.companionId !== 'string' || !args.companionId || typeof args.question !== 'string' || !Number.isFinite(args.sentAt)) {
-        await sendToolError(callId, '缺少伙伴或发送时间。', 'INVALID_PARAMS');
+        await replyError(callId, '缺少伙伴或发送时间。', 'INVALID_PARAMS');
         return;
       }
       const result = await partnerReplyState({ companionId: args.companionId, text: args.question, sentAt: args.sentAt });
-      await sendSuccess(callId, '伙伴状态：' + result.state, result);
+      await replySuccess(callId, '伙伴状态：' + result.state, result);
       return;
     }
 
     if (tool === 'open_companion') {
       if (typeof args.companionId !== 'string' || !args.companionId) {
-        await sendToolError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
+        await replyError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
         return;
       }
       if (typeof cindy.companions?.open !== 'function') {
-        await sendToolError(callId, '当前 Cindy 版本无法打开伙伴的对话，请在左侧伙伴列表里找到它。', 'UNSUPPORTED');
+        await replyError(callId, '当前 Cindy 版本无法打开伙伴的对话，请在左侧伙伴列表里找到它。', 'UNSUPPORTED');
         return;
       }
       try {
         await cindy.companions.open({ companionId: args.companionId });
-        await sendSuccess(callId, '已打开伙伴的对话。', { opened: true });
+        await replySuccess(callId, '已打开伙伴的对话。', { opened: true });
       } catch (err) {
-        await sendToolError(callId, CHAT_ERRORS[err?.code] || '没能打开这位伙伴的对话。', err?.code || 'OPEN_FAILED');
+        await replyError(callId, CHAT_ERRORS[err?.code] || '没能打开这位伙伴的对话。', err?.code || 'OPEN_FAILED');
       }
       return;
     }
@@ -892,10 +894,10 @@ cindy.onHostMessage(async function (msg) {
         const msgText = code === 'CANCELLED'
           ? '已取消目录选择。'
           : '无法打开系统目录选择器。可以在工作台改为输入知识库文件夹路径。';
-        await sendToolError(callId, msgText, code);
+        await replyError(callId, msgText, code);
         return;
       }
-      await registerVault(callId, picked);
+      await registerVault(callId, picked, replySuccess);
       return;
     }
 
@@ -903,31 +905,31 @@ cindy.onHostMessage(async function (msg) {
       const checked = await callWorker('inspect_vault_dir', { path: args.path }, callId);
       if (!checked.ok) {
         const error = extractWorkerError(checked, '无法核验这个文件夹。');
-        await sendToolError(callId, error.msg, error.code);
+        await replyError(callId, error.msg, error.code);
         return;
       }
       const folder = checked.result;
       // The workbench shows the resolved folder first; only that exact folder can then be added.
       if (args.confirmed !== true) {
-        await sendSuccess(callId, '请在工作台确认要添加的知识库文件夹。', { pending: folder });
+        await replySuccess(callId, '请在工作台确认要添加的知识库文件夹。', { pending: folder });
         return;
       }
       if (args.path !== folder.path) {
-        await sendToolError(callId, '文件夹位置与确认时不同，请重新检查路径。', 'CONFIRMATION_REQUIRED');
+        await replyError(callId, '文件夹位置与确认时不同，请重新检查路径。', 'CONFIRMATION_REQUIRED');
         return;
       }
-      await registerVault(callId, folder);
+      await registerVault(callId, folder, replySuccess);
       return;
     }
 
     if (tool === 'set_vault_write_policy') {
       if (typeof args.restrictFolders !== 'boolean' || !Array.isArray(args.folders)) {
-        await sendToolError(callId, '请选择有效的写入范围。', 'INVALID_WRITE_POLICY');
+        await replyError(callId, '请选择有效的写入范围。', 'INVALID_WRITE_POLICY');
         return;
       }
       // Only the workbench can call this tool, after its own confirmation step.
       if (args.confirmed !== true) {
-        await sendToolError(callId, '请重新打开工作台，确认后再保存写入规则。', 'CONFIRMATION_REQUIRED');
+        await replyError(callId, '请重新打开工作台，确认后再保存写入规则。', 'CONFIRMATION_REQUIRED');
         return;
       }
       const checked = await callWorker('inspect_vault_write_policy', {
@@ -936,14 +938,14 @@ cindy.onHostMessage(async function (msg) {
       }, callId);
       if (!checked.ok) {
         const error = extractWorkerError(checked);
-        await sendToolError(callId, error.msg, error.code);
+        await replyError(callId, error.msg, error.code);
         return;
       }
       const { vault, policy } = checked.result;
       await serializeWrite(() => patchSettings((settings) => ({
         vault_write_policies: { ...settings.vault_write_policies, [vault.path]: policy },
       })));
-      await sendSuccess(callId, '已保存知识库写入规则。', { vault, policy });
+      await replySuccess(callId, '已保存知识库写入规则。', { vault, policy });
       return;
     }
 
@@ -952,7 +954,7 @@ cindy.onHostMessage(async function (msg) {
       const statusRes = await callWorker('vault_status', { vault: args.vault, _companion: companion }, callId);
       if (!statusRes.ok) {
         const { code, msg: errText } = extractWorkerError(statusRes, '读取 Obsidian 知识库状态失败。');
-        await sendToolError(callId, errText, code);
+        await replyError(callId, errText, code);
         return;
       }
       const vaultId = statusRes.result?.activeVault?.id || args.vault;
@@ -977,7 +979,7 @@ cindy.onHostMessage(async function (msg) {
         searchResults,
         companion,
       };
-      await sendSuccess(callId, '已打开 Obsidian 知识库工作台。', payload);
+      await replySuccess(callId, '已打开 Obsidian 知识库工作台。', payload);
       return;
     }
 
@@ -1006,14 +1008,14 @@ cindy.onHostMessage(async function (msg) {
       );
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '写入笔记失败。');
-        await sendToolError(callId, errText, code, Boolean(res.data?.errorCode && code !== 'WRITE_OUTCOME_UNKNOWN'));
+        await replyError(callId, errText, code, Boolean(res.data?.errorCode && code !== 'WRITE_OUTCOME_UNKNOWN'));
         return;
       }
       const r = res.result;
       const summary = '已更新笔记 ' + r.path + '（动作: ' + r.action + '，知识库: ' + r.vault.name + '）。' +
         (r.redirectedFrom ? '已按伙伴「' + (companion?.name || '') + '」的专属文件夹保存（原路径 ' + r.redirectedFrom + '）。' : '') +
         (r.companionFolderWarning ? r.companionFolderWarning : '');
-      await sendSuccess(callId, summary, r);
+      await replySuccess(callId, summary, r);
       return;
     }
 
@@ -1041,10 +1043,10 @@ cindy.onHostMessage(async function (msg) {
       );
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '操作 Canvas 白板失败。');
-        await sendToolError(callId, errText, code);
+        await replyError(callId, errText, code);
         return;
       }
-      await sendSuccess(callId, summarizeResult('canvas_ops', res.result), res.result);
+      await replySuccess(callId, summarizeResult('canvas_ops', res.result), res.result);
       return;
     }
 
@@ -1068,22 +1070,65 @@ cindy.onHostMessage(async function (msg) {
     ]);
 
     if (directMethods.has(tool)) {
-      const params = tool === 'vault_status' ? { ...args, _companion: await companionContext(sessionContext?.session_id) } : args;
+      const params = tool === 'vault_status'
+        ? { ...args, _workbench: msg.localWorkbench === true, _companion: await companionContext(sessionContext?.session_id) }
+        : args;
       const res = await callWorker(tool, params, callId);
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '执行 Obsidian 工具失败。');
         const rejectedWrite = (tool === 'save_note_source' || (tool === 'daily_note' && args.action !== 'read')) &&
           res.data?.errorCode && code !== 'WRITE_OUTCOME_UNKNOWN';
-        await sendToolError(callId, errText, code, Boolean(rejectedWrite));
+        await replyError(callId, errText, code, Boolean(rejectedWrite));
         return;
       }
-      await sendSuccess(callId, summarizeResult(tool, res.result), res.result);
+      await replySuccess(callId, summarizeResult(tool, res.result), res.result);
       return;
     }
 
-    await sendToolError(callId, '未知工具调用: ' + tool, 'UNKNOWN_TOOL');
+    await replyError(callId, '未知工具调用: ' + tool, 'UNKNOWN_TOOL');
   } catch (err) {
-    await sendToolError(callId, err && err.message ? err.message : '插件内部执行异常。', 'INTERNAL_PLUGIN_ERROR',
+    await replyError(callId, err && err.message ? err.message : '插件内部执行异常。', 'INTERNAL_PLUGIN_ERROR',
       Boolean(err?.writeNotCommitted));
   }
-});
+}
+cindy.onHostMessage((message) => handleHostMessage(message));
+
+// The local workbench shares this installed plugin's origin and partition. Expose
+// only the operations the global workbench uses. Agent-only operations and
+// options that require task authorization are never accepted on this channel.
+const localWorkbenchTools = new Set([
+  'vault_status', 'list_files', 'search_notes', 'read_note', 'open_note_editor',
+  'read_note_source', 'resolve_links', 'save_note_source', 'write_note', 'write_receipt',
+  'daily_note', 'open_in_obsidian', 'pick_vault_dir', 'add_vault_path', 'set_vault_write_policy',
+  'companion_folders', 'set_companion_folder', 'list_chat_companions', 'ask_companion',
+  'companion_reply', 'open_companion',
+]);
+try {
+  const channel = new BroadcastChannel('obsidian-local-workbench-v1');
+  channel.onmessage = ({ data }) => {
+    if (!data || data.kind !== 'request' || typeof data.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(data.id)) return;
+    const respond = (result) => channel.postMessage({ kind: 'result', id: data.id, result });
+    if (data.tool === 'ping') {
+      respond({ structuredContent: { ready: true } });
+      return;
+    }
+    const { tool } = data;
+    const reject = () => sendToolError(undefined, '本机工作台不支持这项操作。', 'LOCAL_TOOL_NOT_AVAILABLE', true,
+      (payload) => respond(payload.result));
+    if (typeof tool !== 'string' || !localWorkbenchTools.has(tool) || !isPlainObject(data.args)) {
+      reject();
+      return;
+    }
+    const { session_context, sessionId, _companion, _workbench, ...args } = data.args;
+    if ((tool === 'write_note' && (args.mode !== 'create' || args.content !== '')) ||
+        (tool === 'daily_note' && !['read', 'append', 'add-task'].includes(args.action))) {
+      reject();
+      return;
+    }
+    // A native page does not have a host tool call ID. Do not mint or forward one.
+    const send = (payload) => respond(payload.result);
+    void handleHostMessage({ type: 'tool-call', tool, args, localWorkbench: true }, send);
+  };
+} catch {
+  // Hosts without same-origin channels can continue to use the MCP workbench.
+}

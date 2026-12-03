@@ -1,0 +1,1538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Obsidian 知识库工作台</title>
+<style id="vendor-note-editor-css">
+/* Built from scripts/editor with @atomic-editor/editor and CodeMirror 6 (MIT). See THIRD_PARTY_NOTICES.md. */
+/*
+ * @atomic/editor — inline live-preview styles.
+ *
+ * Every rule below sets font-size / weight / decoration purely by CSS
+ * class, and does NOT depend on cursor state. Line heights therefore
+ * stay constant whether the line is "active" (syntax tokens visible)
+ * or "inactive" (tokens hidden by the inline-preview extension's
+ * replace-decorations) — that's what eliminates the layout-shift
+ * problem from widget-replacement approaches.
+ *
+ * Vertical-rhythm rules use `padding` on .cm-line, not `margin`. CM6
+ * measures each line's bounding-box height for virtualization;
+ * padding is inside the box (measured), margin is outside (not
+ * measured), so only padding yields the reader's spacing without
+ * confusing CM6.
+ *
+ * Theming contract: every color / font / size token below reads from
+ * a `--atomic-editor-*` custom property with an inline fallback. The
+ * defaults target a dark background; override the prefixed vars on
+ * any ancestor of the editor to theme it for your app.
+ */
+
+/* Root container — fills its parent so the CM6 scroller can take over
+ * scrolling behavior. Previously relied on Tailwind `h-full w-full`
+ * applied in the React layer, which only worked for consumers who had
+ * Tailwind configured. Baking the sizing into the package means
+ * dropping the editor into any height-bounded parent just works. */
+.atomic-cm-editor {
+  position: relative;
+  height: 100%;
+  width: 100%;
+}
+
+/* Content container — constrain to a comfortable reading width. This
+ * is where the prose feel mostly comes from: line length in the
+ * 60–75ch range is what lets the eye sweep naturally. The full editor
+ * frame can still be wide (for search UI, sidebars, etc.) — only the
+ * text column is narrowed. */
+.atomic-cm-editor .cm-content {
+  max-width: var(--atomic-editor-measure, 70ch);
+  margin-inline: auto;
+  padding-inline: 0.5rem;
+  font-family: var(--atomic-editor-font, system-ui, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: var(--atomic-editor-body-size, 1.0625rem);
+  line-height: var(--atomic-editor-body-leading, 1.7);
+  color: var(--atomic-editor-fg, #dcddde);
+  text-wrap: pretty;
+}
+
+/* Heading lines. Padding-top (not margin-top) creates the rhythm so
+ * CM6's line-height measurement stays correct.
+ *
+ * These values are intentionally small (≤ 0.2em). Prior values
+ * (0.4em–0.7em) produced a tall visual strip above the heading's
+ * text that belongs to the heading's hit-box but looks identical to
+ * the empty separator line above it. Users would click the visual
+ * "blank space above the heading" and land on the heading by
+ * surprise. The empty markdown line before a heading (which almost
+ * every real doc has) supplies the rest of the rhythm naturally. */
+.cm-line.cm-atomic-h1 {
+  font-size: 1.35em;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  padding-top: 0.15em;
+  padding-bottom: 0.1em;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-line.cm-atomic-h2 {
+  font-size: 1.2em;
+  font-weight: 700;
+  line-height: 1.35;
+  padding-top: 0.15em;
+  padding-bottom: 0.1em;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-line.cm-atomic-h3 {
+  font-size: 1.1em;
+  font-weight: 600;
+  line-height: 1.4;
+  padding-top: 0.12em;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-line.cm-atomic-h4 {
+  font-size: 1em;
+  font-weight: 600;
+  padding-top: 0.1em;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-line.cm-atomic-h5 {
+  font-size: 0.95em;
+  font-weight: 600;
+  padding-top: 0.08em;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-line.cm-atomic-h6 {
+  font-size: 0.9em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding-top: 0.08em;
+  color: var(--atomic-editor-fg-muted, #888);
+}
+
+/* Blockquote lines — each line in the quote gets a left rail. Putting
+ * the rail on every line means the visual continues for multi-line
+ * quotes even though each line is an independent DOM element. */
+.cm-line.cm-atomic-blockquote {
+  padding-left: 1rem;
+  border-left: 3px solid var(--atomic-editor-accent-soft, color-mix(in srgb, #7c3aed 72%, white 28%));
+  color: var(--atomic-editor-fg-muted, #888);
+}
+
+/* Fenced-code lines — subtle backdrop plus a left rail so the block
+ * reads as a contained unit. The rail is an *inset box-shadow*, not a
+ * border, so it adds no width and never perturbs the line-box geometry
+ * CM6 measures for virtualization (a real border would shift the
+ * padding math between active/inactive states). */
+.cm-line.cm-atomic-fenced-code {
+  font-family: var(--atomic-editor-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.92em;
+  background: var(--atomic-editor-code-bg, color-mix(in srgb, #2d2d2d 88%, black 12%));
+  box-shadow: inset 2px 0 0
+    var(--atomic-editor-code-rail, color-mix(in srgb, var(--atomic-editor-accent, #7c3aed) 45%, var(--atomic-editor-border, #3d3d3d) 55%));
+  padding-left: 0.75rem;
+  padding-right: 0.75rem;
+}
+
+/* `drawSelection()` paints behind content, where the opaque code backdrop
+ * would cover it. A selection-only inline decoration mirrors the same token
+ * above the block background while leaving syntax-highlighted text on top. */
+.cm-atomic-fenced-selection {
+  background-color: var(
+    --atomic-editor-selection-bg,
+    color-mix(in srgb, #7c3aed 28%, #1e1e1e 72%)
+  );
+}
+
+/* Inline content marks — applied on the text inside **…**, *…*, `…`,
+ * ~~…~~, [text](url). Styling only; no height changes. */
+.cm-atomic-strong {
+  font-weight: 700;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-atomic-em {
+  font-style: italic;
+}
+
+.cm-atomic-inline-code {
+  font-family: var(--atomic-editor-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.88em;
+  color: var(--atomic-editor-fg, #dcddde);
+  background: var(--atomic-editor-code-bg, color-mix(in srgb, #2d2d2d 88%, black 12%));
+  border-radius: 0.35rem;
+  padding: 0.08em 0.35em;
+  word-break: break-word;
+}
+
+.cm-atomic-strike {
+  text-decoration: line-through;
+  color: var(--atomic-editor-fg-muted, #888);
+}
+
+.cm-atomic-highlight {
+  background: color-mix(in srgb, var(--atomic-editor-accent-bright, #a78bfa) 20%, transparent 80%);
+  border-radius: 0.2em;
+  color: var(--atomic-editor-fg, #dcddde);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* Delimiter characters for emphasis marks we supplemented manually
+ * (see `supplementMidTypingEmphasis` in inline-preview.ts). Each
+ * class mirrors what an `EmphasisMark` token would pick up through
+ * syntax highlighting when lezer does parse the pattern: faint
+ * color from `processingInstruction`, plus the parent scope's
+ * weight / style / decoration so the delimiter glyph keeps the
+ * same metrics whether lezer recognized the emphasis or not.
+ * Without the matching weight / style, `**` would visibly change
+ * width as the user types through a trailing space. */
+.cm-atomic-strong-mark {
+  color: var(--atomic-editor-fg-faint, #666);
+  font-weight: 700;
+}
+
+.cm-atomic-em-mark {
+  color: var(--atomic-editor-fg-faint, #666);
+  font-style: italic;
+}
+
+.cm-atomic-strike-mark {
+  color: var(--atomic-editor-fg-faint, #666);
+  text-decoration: line-through;
+}
+
+.cm-atomic-highlight-mark {
+  color: var(--atomic-editor-fg-faint, #666);
+  background: transparent;
+}
+
+.cm-atomic-link {
+  color: var(--atomic-editor-link, #818cf8);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.15em;
+  /* No pointer cursor on the link text — the text is editable like
+   * any other content. The pointer cursor is scoped to the trailing
+   * icon below, which is the actual open-in-new-tab affordance. */
+}
+
+.cm-atomic-link:hover {
+  color: var(--atomic-editor-link-hover, #a5b4fc);
+}
+
+/* External-link icon. In prose it's a `::after` pseudo-element; inside
+ * table cells it's a real `.cm-atomic-link-icon` element (a pseudo can't
+ * receive a click, so the in-cell icon wouldn't open the link). Both
+ * share the masked-SVG visual so the color tracks the link color via
+ * `background-color`. */
+.cm-atomic-link::after,
+.cm-atomic-link-icon {
+  display: inline-block;
+  width: 0.78em;
+  height: 0.78em;
+  margin-left: 0.32em;
+  vertical-align: -0.02em;
+  cursor: pointer;
+  background-color: color-mix(in srgb, var(--atomic-editor-link, #818cf8) 82%, white 18%);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cg%3E%3Cpath d='M10.0002 5H8.2002C7.08009 5 6.51962 5 6.0918 5.21799C5.71547 5.40973 5.40973 5.71547 5.21799 6.0918C5 6.51962 5 7.08009 5 8.2002V15.8002C5 16.9203 5 17.4801 5.21799 17.9079C5.40973 18.2842 5.71547 18.5905 6.0918 18.7822C6.5192 19 7.07899 19 8.19691 19H15.8031C16.921 19 17.48 19 17.9074 18.7822C18.2837 18.5905 18.5905 18.2839 18.7822 17.9076C19 17.4802 19 16.921 19 15.8031V14M20 9V4M20 4H15M20 4L13 11' stroke='%23000000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/g%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cg%3E%3Cpath d='M10.0002 5H8.2002C7.08009 5 6.51962 5 6.0918 5.21799C5.71547 5.40973 5.40973 5.71547 5.21799 6.0918C5 6.51962 5 7.08009 5 8.2002V15.8002C5 16.9203 5 17.4801 5.21799 17.9079C5.40973 18.2842 5.71547 18.5905 6.0918 18.7822C6.5192 19 7.07899 19 8.19691 19H15.8031C16.921 19 17.48 19 17.9074 18.7822C18.2837 18.5905 18.5905 18.2839 18.7822 17.9076C19 17.4802 19 16.921 19 15.8031V14M20 9V4M20 4H15M20 4L13 11' stroke='%23000000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/g%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  opacity: 0.9;
+}
+
+.cm-atomic-link::after {
+  content: "";
+}
+
+/* The real in-cell icon must be clickable but never selectable / part
+ * of caret navigation. */
+.cm-atomic-link-icon {
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* In cells the icon is a real element — suppress the pseudo so the icon
+ * doesn't render twice. */
+.cm-atomic-table-cell-source .cm-atomic-link::after {
+  content: none;
+}
+
+.cm-atomic-link:hover::after,
+.cm-atomic-link-icon:hover {
+  background-color: color-mix(in srgb, var(--atomic-editor-link-hover, #a5b4fc) 84%, white 16%);
+  opacity: 1;
+}
+
+.cm-atomic-wiki-link {
+  color: var(--atomic-editor-link, #818cf8);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.15em;
+  cursor: pointer;
+}
+
+.cm-atomic-wiki-link:hover {
+  color: var(--atomic-editor-link-hover, #a5b4fc);
+}
+
+.cm-atomic-wiki-link-missing,
+.cm-atomic-wiki-link-unresolved {
+  color: var(--atomic-editor-fg-muted, #888);
+  text-decoration-style: dotted;
+}
+
+.cm-atomic-wiki-link-loading {
+  color: var(--atomic-editor-fg-muted, #888);
+}
+
+.cm-atomic-wiki-link-hidden-syntax {
+  color: transparent;
+  font-size: 0;
+  letter-spacing: 0;
+  user-select: none;
+}
+
+/* Horizontal rule — on inactive lines, the raw `***` / `---` /
+ * `___` characters are hidden by Decoration.replace, and a visual
+ * rule is drawn through the center of the line via a pseudo-element.
+ * The line keeps its natural line-height so height stays stable
+ * between active and inactive states (active shows the raw chars). */
+.cm-line.cm-atomic-hr {
+  position: relative;
+}
+
+.cm-line.cm-atomic-hr::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  border-top: 1px solid var(--atomic-editor-border, #3d3d3d);
+  pointer-events: none;
+}
+
+/* Image block widget — rendered below the source line containing
+ * the `![alt](url)` markdown. Natural image size up to the editor's
+ * content width (`max-width: 100%` of .cm-content, which is the
+ * reading-width column). Smaller images render at their own size,
+ * left-aligned. Aspect ratio preserved by `height: auto`. */
+.cm-atomic-image {
+  padding: 0.35em 0;
+}
+
+.cm-atomic-image img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.4em;
+}
+
+/* Bullet widget — replaces the raw `-` / `*` marker on bullet-list
+ * items. Matches the visual weight of a real list marker while
+ * staying in the muted-secondary color so the item text dominates. */
+/* Shared marker alcove — forces bullet, task checkbox, and
+ * ordered-list number into the same fixed horizontal width so the
+ * inline-preview line padding / text-indent math is stable across
+ * list kinds. Width here must match LIST_ALCOVE_EM in
+ * inline-preview.ts. Without the fixed width, wrapped-line
+ * indent lands in different places for each kind because the raw
+ * marker widths differ per font. */
+.cm-atomic-list-marker {
+  display: inline-block;
+  width: 0.9em;
+  margin-right: 0.3em;
+  text-align: right;
+}
+
+/* Bullet-only visual styling on top of the shared alcove. */
+.cm-atomic-bullet {
+  color: var(--atomic-editor-fg-muted, #888);
+  font-weight: 700;
+}
+
+/* GFM task-list checkbox widget — replaces `[ ]` / `[x]` in a task
+ * item. Styled as a small custom square rather than the platform's
+ * native checkbox so it reads closer to Obsidian across browsers.
+ * Width+margin still total 1.2em to match ALCOVE_EM in
+ * inline-preview.ts. The trailing space after `[ ]` in the source is
+ * swallowed by the replace decoration. */
+.cm-atomic-task-checkbox {
+  width: 1.05em;
+  height: 1.05em;
+  margin: 0 0.31em 0 -0.16em;
+  font-size: inherit;
+  vertical-align: 0.1em;
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  border: 1.5px solid var(--atomic-editor-fg-muted, #888);
+  border-radius: 0.22em;
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+  display: inline-grid;
+  place-content: center;
+  transform: translateY(-0.04em);
+}
+
+.cm-atomic-task-checkbox::after {
+  content: "";
+  width: 0.26em;
+  height: 0.5em;
+  border-right: 0.12em solid #ffffff;
+  border-bottom: 0.12em solid #ffffff;
+  transform: rotate(45deg) translate(-0.03em, -0.04em);
+  opacity: 0;
+}
+
+.cm-atomic-task-checkbox:checked {
+  background: var(--atomic-editor-accent, #7c3aed);
+  border-color: var(--atomic-editor-accent, #7c3aed);
+}
+
+.cm-atomic-task-checkbox:checked::after {
+  opacity: 1;
+}
+
+.cm-atomic-task-checkbox:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--atomic-editor-accent, #7c3aed) 28%, transparent 72%);
+}
+
+/* Forced-colors mode removes box shadows, so retain a visible keyboard
+ * focus indicator using system colors instead. */
+@media (forced-colors: active) {
+  .cm-atomic-task-checkbox:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+}
+
+/* Whole-line strike for completed task items. */
+.cm-line.cm-atomic-task-done {
+  color: var(--atomic-editor-fg-faint, #666);
+  text-decoration: line-through;
+}
+
+/* WYSIWYG table block widget — emitted by `tables()` in
+ * table-widget.ts. The Table node's source range is fully replaced
+ * by this rendered `<table>`; users interact with cells directly
+ * via `contenteditable`, with Tab / Shift-Tab moving focus between
+ * cells and Tab past the last cell appending a new row.
+ *
+ * Horizontal scroll on the wrapper so wide tables (common in
+ * RSS-ingested content) don't squish their cells to unreadable
+ * widths on narrow viewports. The inner `<table>` uses
+ * `width: max-content` + `min-width: 100%` so it fills the reading
+ * column when narrow and grows past it (triggering the scrollbar)
+ * when content needs more room. `overscroll-behavior-x: contain`
+ * keeps a horizontal flick from bubbling up and scrolling the
+ * whole editor sideways. */
+/* Table wrapper — horizontal scroll contained here so wide
+ * tables don't push the editor's content box wider than the
+ * viewport. Paired with `.cm-content { min-width: 0 }` in the
+ * theme, which is what actually keeps the content box pinned to
+ * parent width (CM6's base theme sets `min-width: max-content`,
+ * which otherwise lets a wide child expand the whole scroller).
+ * Without that pairing no amount of table-level overflow
+ * constraints would hold — the symptom was the editor briefly
+ * going wider than the viewport on mobile when a wide table
+ * entered the rendered viewport. */
+.cm-atomic-table {
+  /* Use padding, not margin, for vertical rhythm around the table.
+   * CM6's heightmap measures block-widget heights via
+   * `getBoundingClientRect`, which EXCLUDES margin but INCLUDES
+   * padding. A `margin: 0.5em 0` here meant the heightmap allocated
+   * less height than the DOM layout flow actually consumed — 1em
+   * (~17px) less on typical font sizes. That drift shifted every
+   * line below the table in CM6's heightmap vs the DOM, so clicks
+   * at a visual Y were routed to the doc line BELOW the one
+   * visually targeted. User-visible symptom: clicking an empty
+   * line above a heading placed the caret on the heading; clicking
+   * text in a task item with the caret on the empty line below
+   * left the caret in place (because the "wrong" line was the same
+   * as the current caret). Padding keeps the bbox honest so CM6's
+   * heightmap matches the DOM. */
+  padding: 0.5em 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cm-atomic-table table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  font-family: var(--atomic-editor-font, system-ui, sans-serif);
+}
+
+.cm-atomic-table th,
+.cm-atomic-table td {
+  border: 1px solid var(--atomic-editor-border, #3d3d3d);
+  padding: 0.35em 0.6em;
+  text-align: left;
+  vertical-align: top;
+  min-width: 2em;
+  min-height: 1.5em;
+}
+
+.cm-atomic-table th {
+  font-weight: 700;
+  background: var(--atomic-editor-code-bg, color-mix(in srgb, #2d2d2d 88%, black 12%));
+}
+
+/* Cells aren't contenteditable themselves; the inner source element
+ * is. Outline the whole cell when focus lands inside so the edit
+ * target reads as "the cell" even though the DOM is split. */
+.cm-atomic-table th:focus-within,
+.cm-atomic-table td:focus-within {
+  outline: 2px solid var(--atomic-editor-accent, #7c3aed);
+  outline-offset: -2px;
+}
+
+/* The editable source inside a cell — always shows the raw markdown
+ * the user types, whether or not the cell also has a rendered image
+ * preview below. Blank outline because the cell's :focus-within
+ * ring is what signals the active edit target. */
+.cm-atomic-table-cell-source {
+  outline: none;
+  min-height: 1.2em;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Inline-mark delimiters (`**`, `__`, `*`, `_`, `~~`, `[`, `]`, `(`, `)`,
+ * URLs) inside table cells. Hidden by default so the reader sees only
+ * the rendered content — bold text without `**`, link text without
+ * brackets or URL. The delimiters remain in the DOM (so textContent
+ * round-trips to the raw markdown on input) but take zero space and
+ * the caret can't navigate into them.
+ *
+ * When the caret enters a mark wrap, JS adds `active` and the
+ * descendant delimiters reveal — so the user can actually edit them.
+ * Nested marks (bold-containing-italic) all reveal together when any
+ * of them contains the caret, because the JS walks ancestors. */
+.cm-atomic-table-cell-source .cm-atomic-mark {
+  display: none;
+}
+
+.cm-atomic-table-cell-source .cm-atomic-strong-wrap.active > .cm-atomic-mark,
+.cm-atomic-table-cell-source .cm-atomic-em-wrap.active > .cm-atomic-mark,
+.cm-atomic-table-cell-source .cm-atomic-strike-wrap.active > .cm-atomic-mark,
+.cm-atomic-table-cell-source .cm-atomic-highlight-wrap.active > .cm-atomic-mark,
+.cm-atomic-table-cell-source .cm-atomic-link-wrap.active > .cm-atomic-mark {
+  display: inline;
+  color: var(--atomic-editor-fg-faint, #666);
+  font-weight: normal;
+  font-style: normal;
+  text-decoration: none;
+}
+
+/* Link URL: monospace hint + size cut so a long URL doesn't dominate
+ * the cell's width once its wrap becomes active. */
+.cm-atomic-table-cell-source .cm-atomic-link-wrap.active > .cm-atomic-link-url {
+  font-family: var(--atomic-editor-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.88em;
+}
+
+.cm-atomic-table-cell-source .cm-atomic-highlight {
+  background: color-mix(in srgb, var(--atomic-editor-accent-bright, #a78bfa) 20%, transparent 80%);
+  border-radius: 0.18em;
+  color: var(--atomic-editor-fg, #dcddde);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* Rendered image preview strip below the source text. Mirrors how
+ * block-level images render outside a table: the `![alt](url)`
+ * markdown is the source of truth, but the user sees the image in
+ * the resting state — the raw markdown only appears when the cell
+ * is focused for editing (see :focus-within rule below). */
+.cm-atomic-table-cell-preview {
+  margin-top: 0.35em;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3em;
+  user-select: none;
+}
+
+/* Mirror the block-image invariant from outside tables: on an
+ * inactive cell, the raw `![alt](url)` markdown hides and only the
+ * rendered image shows. Focus the cell (click or Tab) to bring the
+ * source back so it can be edited.
+ *
+ * We visually hide the source without `display: none` so it stays in
+ * the DOM and remains focusable — Tab nav calls `source.focus()`
+ * explicitly and would silently fail on a display:none element. The
+ * position:absolute + zero-size pattern keeps the element interactive
+ * while taking no visible space. */
+.cm-atomic-table th[data-has-image]:not(:focus-within) .cm-atomic-table-cell-source,
+.cm-atomic-table td[data-has-image]:not(:focus-within) .cm-atomic-table-cell-source {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* Inline images inside table cells. Capped so a tall image doesn't
+ * balloon a single row into half the viewport. Users who want larger
+ * in-cell images can do without for now — we'd need Obsidian's
+ * `[[file|width]]` alias syntax to make it controllable. */
+.cm-atomic-table-cell-image {
+  display: block;
+  max-width: 14em;
+  max-height: 5em;
+  border-radius: 0.2em;
+  cursor: pointer;
+}
+
+/* Table context menu — right-click a cell to insert / delete rows
+ * and columns. Mounted on document.body so positioning isn't
+ * affected by CM6's overflow scroll. */
+.cm-atomic-table-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 170px;
+  padding: 0.25rem 0;
+  background: var(--atomic-editor-bg-panel, #252525);
+  border: 1px solid var(--atomic-editor-border, #3d3d3d);
+  border-radius: var(--atomic-editor-radius, 6px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  font-family: var(--atomic-editor-font, system-ui, sans-serif);
+  font-size: 0.82rem;
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-atomic-table-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 0.35rem 0.75rem;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.cm-atomic-table-menu-item:hover {
+  background: var(--atomic-editor-bg-surface, #2d2d2d);
+}
+
+.cm-atomic-table-menu-sep {
+  height: 1px;
+  margin: 0.25rem 0;
+  background: var(--atomic-editor-border, #3d3d3d);
+}
+
+/* Find-in-document panel — single compact row of input + match
+ * counter + prev / next / close icon buttons. Rendered at the top
+ * of the editor by the `search()` extension; DOM built in the
+ * editor component (`defaultSearchPanel`). Styled to match the
+ * rest of the app's control surface: card-toned background,
+ * rounded inputs with an accent focus ring, muted-secondary for
+ * secondary text. */
+.atomic-editor-search-panel {
+  padding: 0.5rem 0.6rem;
+  background: var(--atomic-editor-bg-panel, #252525);
+  border-bottom: 1px solid var(--atomic-editor-border, #3d3d3d);
+  font-family: var(--atomic-editor-font, system-ui, sans-serif);
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.atomic-editor-search-panel form {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.cm-atomic-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.4rem 0.65rem;
+  background: var(--atomic-editor-bg-surface, #2d2d2d);
+  border: 1px solid var(--atomic-editor-border, #3d3d3d);
+  border-radius: var(--atomic-editor-radius, 6px);
+  color: inherit;
+  font: inherit;
+  font-size: 0.875rem;
+  outline: none;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.cm-atomic-search-input:focus {
+  border-color: transparent;
+  box-shadow: 0 0 0 2px var(--atomic-editor-accent, #7c3aed);
+}
+
+.cm-atomic-search-input::placeholder {
+  color: var(--atomic-editor-fg-muted, #888);
+}
+
+.cm-atomic-search-count {
+  flex: 0 0 auto;
+  color: var(--atomic-editor-fg-muted, #888);
+  font-size: 0.75rem;
+  white-space: nowrap;
+  min-width: 0;
+  user-select: none;
+}
+
+.cm-atomic-search-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--atomic-editor-radius, 6px);
+  color: var(--atomic-editor-fg-muted, #888);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.cm-atomic-search-btn:hover {
+  background: var(--atomic-editor-bg-surface, #2d2d2d);
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-atomic-search-btn:focus-visible {
+  outline: none;
+  border-color: var(--atomic-editor-accent, #7c3aed);
+  color: var(--atomic-editor-fg, #dcddde);
+}
+
+.cm-atomic-search-btn svg {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+/* Highlight matches in the document. Active match gets a stronger
+ * fill; other matches share the same tone in a lighter shade. The
+ * background-color custom properties are pre-mixed in src/index.css
+ * to alpha-blend cleanly over whatever theme backdrop is active. */
+.cm-searchMatch {
+  background: var(--atomic-editor-search-bg, rgba(124, 58, 237, 0.28));
+  border-radius: 2px;
+}
+
+.cm-searchMatch-selected {
+  background: var(--atomic-editor-search-bg-active, rgba(124, 58, 237, 0.6));
+}
+
+/* Initial reveal highlight — paired with the `initialRevealText` prop
+ * and the `revealText()` imperative method on the editor handle.
+ * Starts at a stronger accent-tinted background, settles to a softer
+ * one, then fades to transparent over ~3.2s so the reader's eye
+ * catches the match on arrival without the highlight lingering.
+ *
+ * Two tokens so consumers can theme either the peak or the settled
+ * state independently of the main search-match colors. */
+.cm-initialRevealMatch {
+  background: var(
+    --atomic-editor-initial-reveal-bg,
+    color-mix(in srgb, var(--atomic-editor-accent-soft, #a78bfa) 28%, transparent 72%)
+  );
+  border-radius: 0.2rem;
+  animation: atomic-initial-reveal-fade 3.2s ease-out forwards;
+}
+
+@keyframes atomic-initial-reveal-fade {
+  0% {
+    background: var(
+      --atomic-editor-initial-reveal-bg-strong,
+      color-mix(in srgb, var(--atomic-editor-accent-soft, #a78bfa) 42%, transparent 58%)
+    );
+  }
+  65% {
+    background: var(
+      --atomic-editor-initial-reveal-bg,
+      color-mix(in srgb, var(--atomic-editor-accent-soft, #a78bfa) 28%, transparent 72%)
+    );
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+/* Light-theme overrides. Consumers opt in by setting `data-theme="light"`
+ * on any ancestor of the editor. The dark defaults above remain unchanged;
+ * this block just re-maps the `--atomic-editor-*` variables with light
+ * values so the same class graph renders cleanly on a pale backdrop.
+ *
+ * Code-highlight colors swap from Material Palenight to a set tuned for
+ * light backgrounds — the palette ideas come from GitHub's light theme
+ * and the original Solarized Light. */
+[data-theme="light"] .atomic-cm-editor {
+  --atomic-editor-fg: #24292f;
+  --atomic-editor-fg-muted: #57606a;
+  --atomic-editor-fg-faint: #8c959f;
+  --atomic-editor-bg: #ffffff;
+  --atomic-editor-bg-panel: #f6f8fa;
+  --atomic-editor-bg-surface: #eaeef2;
+  --atomic-editor-border: #d0d7de;
+  --atomic-editor-accent: #6639ba;
+  --atomic-editor-accent-bright: #8250df;
+  /* accent-soft drives the blockquote rail and reveal tint. Previously
+   * unset here, so light mode borrowed the dark lavender — now a light
+   * violet tuned for a pale backdrop. */
+  --atomic-editor-accent-soft: #c4b5fd;
+  /* Links unified into the violet brand (was a standalone blue). */
+  --atomic-editor-link: #6d28d9;
+  --atomic-editor-link-hover: #7c3aed;
+  --atomic-editor-code-bg: #f3f1fb;
+  --atomic-editor-initial-reveal-bg: color-mix(in srgb, #8250df 16%, transparent 84%);
+  --atomic-editor-initial-reveal-bg-strong: color-mix(in srgb, #8250df 30%, transparent 70%);
+  --atomic-editor-selection-bg: color-mix(in srgb, #8250df 18%, transparent 82%);
+  --atomic-editor-search-bg: rgba(251, 189, 8, 0.35);
+  --atomic-editor-search-bg-active: rgba(251, 189, 8, 0.6);
+  --atomic-editor-hl-keyword: #cf222e;
+  --atomic-editor-hl-string: #0a3069;
+  --atomic-editor-hl-number: #0550ae;
+  --atomic-editor-hl-comment: #6e7781;
+  --atomic-editor-hl-type: #953800;
+  --atomic-editor-hl-function: #8250df;
+  --atomic-editor-hl-property: #0550ae;
+  --atomic-editor-hl-regexp: #116329;
+  --atomic-editor-hl-escape: #0550ae;
+  --atomic-editor-hl-tag: #116329;
+  --atomic-editor-hl-variable: #24292f;
+  --atomic-editor-hl-operator: #cf222e;
+  --atomic-editor-hl-invalid: #82071e;
+}
+
+/* Read-only ("reading") mode. The `cm-atomic-readonly` class is set on
+ * the editor wrapper by `readOnlyExtension` (src/read-only.ts). In this
+ * mode nothing reveals its source and the whole document is a reading
+ * surface, so interactive affordances change accordingly. */
+
+/* The entire link is the open target now (not just the trailing icon),
+ * so the text gets the pointer cursor too — for both inline links and
+ * links rendered inside table cells. */
+.cm-atomic-readonly .cm-atomic-link,
+.cm-atomic-readonly .cm-atomic-wiki-link,
+.cm-atomic-readonly .cm-atomic-link-wrap {
+  cursor: pointer;
+}
+
+/* Table cells are inert: no caret, no text cursor. */
+.cm-atomic-readonly .cm-atomic-table-cell-source {
+  cursor: default;
+}
+
+</style>
+<style>
+:root {
+  color-scheme: light dark;
+  --fg: var(--color-text-primary, CanvasText);
+  --bg: var(--color-background-primary, Canvas);
+  --bg2: var(--color-background-secondary, color-mix(in srgb, CanvasText 6%, Canvas));
+  --line: var(--color-border-primary, color-mix(in srgb, CanvasText 16%, transparent));
+  --muted: color-mix(in srgb, var(--fg) 58%, transparent);
+  --hover: color-mix(in srgb, var(--fg) 7%, transparent);
+  --sel: color-mix(in srgb, var(--fg) 12%, transparent);
+  --accent: var(--color-ring-primary, Highlight);
+}
+* { box-sizing: border-box; min-width: 0; }
+body {
+  margin: 0;
+  padding: 10px 12px 18px;
+  font: 13px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif);
+  color: var(--fg);
+  background: var(--bg);
+}
+h1, h2, p { margin: 0; }
+.hidden { display: none !important; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.spacer { flex: 1; }
+svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Controls */
+button, input, textarea, select { font: inherit; color: inherit; }
+button {
+  padding: 6px 12px;
+  cursor: pointer;
+  font-weight: 500;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  transition: background .12s, border-color .12s, color .12s;
+}
+button:hover:not(:disabled) { background: var(--hover); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary { background: var(--fg); color: var(--bg); border-color: transparent; }
+.btn-primary:hover:not(:disabled) { background: var(--fg); opacity: .88; }
+.btn-ghost {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 8px; border-color: transparent; background: transparent; color: var(--muted);
+}
+.btn-ghost:hover:not(:disabled) { color: var(--fg); }
+.icon-btn {
+  display: inline-grid; place-items: center;
+  width: 30px; height: 30px; padding: 0;
+  border-color: transparent; background: transparent; color: var(--muted);
+}
+.icon-btn:hover:not(:disabled) { color: var(--fg); }
+.icon-btn[aria-expanded="true"] { background: var(--sel); color: var(--fg); }
+.icon-btn.small { width: 24px; height: 24px; border-radius: 6px; }
+input, textarea, select {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+input[type=checkbox] { width: auto; }
+textarea { min-height: 120px; resize: vertical; line-height: 1.55; }
+label.field { display: block; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+label.field input, label.field textarea, label.field select { display: block; margin-top: 4px; color: var(--fg); }
+.action-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.help { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-bottom: 8px; }
+.card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.confirm-box p { font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#status {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#status:empty { display: none; }
+
+/* Header */
+.topbar { display: flex; align-items: center; gap: 2px; margin-bottom: 10px; }
+.vault-pick {
+  position: relative; flex: 1;
+  display: flex; align-items: center; gap: 8px;
+  height: 32px; padding: 0 28px 0 9px; margin-right: 4px;
+  border-radius: 9px; background: var(--bg2);
+}
+.vault-pick > svg { color: var(--muted); }
+.vault-pick .chev { position: absolute; right: 8px; width: 14px; height: 14px; pointer-events: none; }
+.vault-pick select {
+  appearance: none; -webkit-appearance: none;
+  border: 0; background: transparent; box-shadow: none;
+  height: 100%; padding: 0; font-weight: 600; cursor: pointer;
+  text-overflow: ellipsis;
+}
+.vault-pick:hover { background: var(--sel); }
+.vault-pick:focus-within { box-shadow: 0 0 0 2px var(--accent); }
+.vault-pick select:focus { box-shadow: none; }
+.settings {
+  margin: 0 0 12px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--bg2);
+}
+.settings .card { background: var(--bg); }
+.settings details { border-top: 1px solid var(--line); padding: 8px 0 2px; margin-top: 8px; }
+.settings details:first-of-type { margin-top: 4px; }
+.settings summary { padding: 2px 0 6px; }
+
+/* Folding headers */
+summary.fold { list-style: none; display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+summary.fold::-webkit-details-marker { display: none; }
+summary.fold .chev { width: 12px; height: 12px; color: var(--muted); transition: transform .15s; }
+details[open] > summary.fold .chev { transform: rotate(90deg); }
+
+/* Segmented tabs */
+.tabs {
+  display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px;
+  padding: 3px; margin-bottom: 12px;
+  border-radius: 10px; background: var(--bg2);
+}
+.tab-btn {
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 6px 4px; border-color: transparent; background: transparent;
+  color: var(--muted); font-size: 12.5px; border-radius: 7px;
+}
+.tab-btn:hover:not(:disabled) { background: transparent; color: var(--fg); }
+.tab-btn.active {
+  background: var(--bg); color: var(--fg); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--line), 0 1px 3px color-mix(in srgb, #000 12%, transparent);
+}
+
+/* Search */
+.searchbox {
+  display: flex; align-items: center; gap: 6px;
+  height: 34px; padding: 0 5px 0 10px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+}
+.searchbox:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.searchbox > svg { color: var(--muted); }
+.searchbox input { flex: 1; width: 100%; height: 100%; padding: 0; border: 0; background: transparent; box-shadow: none; -webkit-appearance: none; }
+.searchbox input::-webkit-search-cancel-button { display: none; }
+.meta-line { font-size: 11.5px; color: var(--muted); margin: 8px 2px 4px; overflow-wrap: anywhere; }
+.meta-line:empty { display: none; }
+
+/* Section headings */
+.section-head { display: flex; align-items: center; gap: 6px; margin: 14px 2px 4px; color: var(--muted); }
+.section-head .i { width: 14px; height: 14px; }
+.section-title { font-size: 11.5px; font-weight: 600; letter-spacing: .03em; }
+#recent-section { margin-bottom: 2px; }
+#recent-section > summary { margin-top: 12px; }
+.more-btn { width: 100%; margin-top: 6px; }
+
+/* Folder tree */
+.tree, .tree ul { list-style: none; margin: 0; padding: 0; }
+.tree ul[role=group] { margin-left: 13px; padding-left: 3px; border-left: 1px solid var(--line); }
+.tree-row {
+  position: relative;
+  display: flex; align-items: center; gap: 5px;
+  width: 100%; min-height: 30px; padding: 3px 8px 3px 3px;
+  border: 0; border-radius: 7px; background: transparent;
+  text-align: left; font-weight: 400;
+}
+.tree-row:hover:not(:disabled) { background: var(--hover); }
+.tree-row.selected { background: var(--sel); font-weight: 600; }
+.tree-row.selected::before {
+  content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px;
+  border-radius: 2px; background: var(--accent);
+}
+.tree-chevron { flex: none; width: 14px; display: grid; place-items: center; }
+.tree-chevron .i { width: 12px; height: 12px; color: var(--muted); transition: transform .15s; }
+.tree-row[aria-expanded="true"] .tree-chevron .i { transform: rotate(90deg); }
+.tree-icon { flex: none; color: var(--muted); }
+.tree-folder .tree-icon { color: color-mix(in srgb, var(--fg) 75%, transparent); }
+.tree-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-folder .tree-label { font-weight: 500; }
+.tree-hint { font-size: 11.5px; color: var(--muted); padding: 4px 8px 4px 26px; }
+
+/* Note lists (search results and recent) */
+.note-list { display: flex; flex-direction: column; gap: 1px; margin-bottom: 8px; }
+.note-item {
+  display: grid; grid-template-columns: 16px 1fr; column-gap: 8px; align-items: start;
+  width: 100%; padding: 7px 8px; text-align: left;
+  border: 0; border-radius: 8px; background: transparent; font-weight: 400;
+}
+.note-item:hover:not(:disabled) { background: var(--hover); }
+.note-item.selected { background: var(--sel); }
+.note-item > .i { margin-top: 2px; color: var(--muted); }
+.note-item-body { display: flex; flex-direction: column; gap: 1px; }
+.note-item-title { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-item-meta { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-item-snippet {
+  font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+#note-list > .note-item-meta { padding: 6px 8px; white-space: normal; }
+#recent-list > .note-item-meta { padding: 4px 8px; white-space: normal; }
+
+/* Reader */
+.reader-bar {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; align-items: center; gap: 2px;
+  padding: 2px 0 8px; margin-bottom: 8px;
+  background: var(--bg); border-bottom: 1px solid var(--line);
+}
+.reader-bar .btn-ghost:first-child { margin-left: -6px; color: var(--fg); font-weight: 600; }
+.reader-article { padding: 2px 2px 16px; }
+.crumbs { font-size: 11.5px; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
+.reader-title { font-size: 21px; line-height: 1.25; font-weight: 700; margin-bottom: 10px; overflow-wrap: anywhere; }
+.reader-title.small { font-size: 15px; margin: 0; flex: 1; }
+.tag-list { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
+.tag-list:empty { display: none; }
+.tag { font-size: 11.5px; padding: 1px 9px; border-radius: 999px; background: var(--bg2); border: 1px solid var(--line); }
+.note-links { margin-top: 16px; font-size: 12px; color: var(--muted); }
+.link-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.link-list button { padding: 3px 10px; font-size: 12px; border-radius: 999px; border: 0; background: var(--bg2); color: var(--fg); overflow-wrap: anywhere; text-align: left; }
+.link-list button:hover { background: var(--sel); }
+body.reading .topbar, body.reading .tabs, body.reading .settings { display: none; }
+.save-state { font-size: 11.5px; padding: 2px 8px; border: 0; background: transparent; color: var(--muted); font-weight: 400; white-space: nowrap; }
+.save-state:disabled { opacity: 1; cursor: default; }
+.save-state[data-tone="warn"] { color: color-mix(in srgb, #e07a1f 78%, var(--fg)); text-decoration: underline; }
+.save-state[data-tone="warn"]:disabled { text-decoration: none; }
+
+/* The note editor (CodeMirror, built from scripts/editor): Cindy's colours and type in place of the package's own. */
+#doc.atomic-cm-editor {
+  height: auto; min-height: 40vh; padding: 10px 0 30vh; margin-top: 10px; border-top: 1px solid var(--line);
+  --atomic-editor-font: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif);
+  --atomic-editor-font-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  --atomic-editor-measure: none;
+  --atomic-editor-body-size: 13.5px;
+  --atomic-editor-body-leading: 1.75;
+  --atomic-editor-bg: var(--bg);
+  --atomic-editor-bg-surface: var(--bg2);
+  --atomic-editor-bg-panel: var(--bg2);
+  --atomic-editor-fg: var(--fg);
+  --atomic-editor-fg-muted: var(--muted);
+  --atomic-editor-fg-faint: color-mix(in srgb, var(--fg) 40%, transparent);
+  --atomic-editor-border: var(--line);
+  --atomic-editor-accent: var(--accent);
+  --atomic-editor-accent-bright: var(--accent);
+  --atomic-editor-accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --atomic-editor-link: var(--fg);
+  --atomic-editor-link-hover: var(--accent);
+  --atomic-editor-code-bg: var(--bg2);
+  --atomic-editor-selection-bg: color-mix(in srgb, var(--accent) 30%, transparent);
+  --atomic-editor-radius: 8px;
+}
+#doc .cm-editor { background: transparent; }
+#doc .cm-editor.cm-focused { outline: none; }
+#doc .cm-content { padding-inline: 0; }
+#doc .cm-remote-flash { border-radius: 3px; animation: remote-flash 2.2s ease-out; }
+@keyframes remote-flash { from { background: color-mix(in srgb, var(--accent) 38%, transparent); } to { background: transparent; } }
+#doc .cm-frontmatter { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: .85em; line-height: 1.6; color: var(--muted); }
+#doc .cm-obsidian-tag { padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; font-size: .92em; }
+#doc .cm-callout { padding-left: .9em; border-left: 3px solid var(--accent); background: var(--bg2); }
+#doc .cm-callout-head { font-weight: 600; }
+#doc .cm-callout-marker { margin-right: .35em; text-transform: capitalize; opacity: .8; }
+#doc .cm-picture-note { margin: 4px 0; padding: 5px 10px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-size: .92em; }
+.notice { margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg2); font-size: 12.5px; }
+.btn-ghost.small { padding: 2px 6px; font-size: 11.5px; gap: 3px; }
+.btn-ghost.small .i { width: 13px; height: 13px; }
+
+/* New-note row and per-folder "+" in the tree */
+.tree-line { position: relative; }
+.tree-add {
+  position: absolute; right: 3px; top: 50%; transform: translateY(-50%);
+  width: 24px; height: 24px; padding: 0; display: grid; place-items: center;
+  border: 0; border-radius: 6px; background: transparent; color: var(--muted); opacity: 0;
+}
+.tree-line:hover .tree-add, .tree-line:focus-within .tree-add, .tree-add:focus-visible { opacity: 1; }
+.tree-add:hover:not(:disabled) { background: var(--sel); color: var(--fg); }
+@media (hover: none) { .tree-add { opacity: .7; } }
+.tree-row.is-target { background: var(--hover); }
+.tree-new { display: flex; align-items: center; gap: 4px; padding: 3px 2px 3px 17px; }
+.tree-new > .i { color: var(--muted); }
+.tree-new input { flex: 1; padding: 4px 8px; font-size: 12.5px; }
+
+/* Capture / daily / empty */
+.empty-state { text-align: center; padding: 28px 14px; color: var(--muted); }
+.empty-state .reader-title { color: var(--fg); font-size: 15px; margin-bottom: 6px; }
+.daily-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.daily-head > svg { color: var(--muted); }
+.daily-preview { margin-bottom: 12px; padding: 10px 12px; max-height: 360px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--bg2); font-size: 13px; line-height: 1.65; }
+.daily-textarea { min-height: 72px; }
+.companion-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--line); }
+.companion-row:first-child { border-top: 0; }
+.companion-name { flex: 1 1 8rem; font-weight: 600; overflow-wrap: anywhere; }
+.companion-row input { flex: 2 1 12rem; width: auto; padding: 5px 8px; }
+.companion-row button { padding: 4px 9px; }
+#add-by-path .card { margin: 8px 0 0; }
+
+/* Asking a partner about selected text */
+.ask-pill {
+  position: fixed; z-index: 40;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 11px; border: 0; border-radius: 999px;
+  background: var(--fg); color: var(--bg); font-size: 12px; font-weight: 600;
+  box-shadow: 0 2px 10px color-mix(in srgb, #000 28%, transparent);
+}
+.ask-pill:hover:not(:disabled) { background: var(--fg); opacity: .9; }
+.ask-sheet {
+  position: fixed; z-index: 30; left: 8px; right: 8px; bottom: 8px;
+  display: flex; flex-direction: column; gap: 8px;
+  max-height: min(80vh, 600px); padding: 10px 12px 12px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--bg);
+  box-shadow: 0 8px 32px color-mix(in srgb, #000 24%, transparent);
+}
+.ask-head { display: flex; align-items: center; gap: 8px; }
+.ask-head > svg { color: var(--muted); }
+.ask-title { font-size: 13px; font-weight: 650; flex: 1; }
+.ask-head select { width: auto; max-width: 48%; padding: 3px 8px; font-size: 12px; }
+.ask-body { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 0; }
+.ask-quote {
+  margin: 0; padding: 6px 10px; max-height: 6.4em; overflow-y: auto;
+  border-left: 3px solid var(--accent); border-radius: 6px; background: var(--bg2);
+  font-size: 12px; line-height: 1.55; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.ask-thread { display: flex; flex-direction: column; gap: 10px; }
+.ask-turn { display: flex; flex-direction: column; gap: 6px; }
+.ask-q {
+  align-self: flex-end; max-width: 92%; padding: 6px 11px;
+  border-radius: 12px 12px 4px 12px; background: var(--sel); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.ask-a { align-self: stretch; font-size: 13px; line-height: 1.65; }
+.ask-a .md { font-size: 13px; line-height: 1.65; }
+.ask-a .ask-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.ask-wait { color: var(--muted); font-size: 12.5px; }
+.ask-wait::after { content: ''; display: inline-block; width: 1.2em; text-align: left; animation: ask-dots 1.2s steps(4, end) infinite; }
+@keyframes ask-dots { 0% { content: ''; } 25% { content: '.'; } 50% { content: '..'; } 75%, 100% { content: '...'; } }
+.ask-note { font-size: 12px; color: var(--muted); padding: 6px 10px; border-radius: 8px; background: var(--bg2); overflow-wrap: anywhere; }
+.ask-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.ask-chips button { padding: 2px 10px; font-size: 11.5px; border-radius: 999px; border-color: var(--line); background: var(--bg2); color: var(--fg); font-weight: 400; }
+.ask-form { display: flex; align-items: flex-end; gap: 6px; }
+.ask-form textarea { flex: 1; min-height: 0; max-height: 7.5em; padding: 6px 10px; resize: none; }
+.ask-form button { padding: 7px 10px; display: inline-grid; place-items: center; height: 34px; }
+.btn-ghost.icon-only { padding: 5px 7px; }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* Rendered Markdown */
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { line-height: 1.3; margin: 1.1em 0 .45em; font-weight: 650; }
+.md h1 { font-size: 1.45em; }
+.md h2 { font-size: 1.25em; }
+.md h3 { font-size: 1.1em; }
+.md h4, .md h5, .md h6 { font-size: 1em; }
+.md p { margin: 0 0 .75em; }
+.md ul, .md ol { margin: 0 0 .75em; padding-left: 1.4em; }
+.md li { margin: .15em 0; }
+.md li > p { margin: 0; }
+.md li > ul, .md li > ol { margin: .15em 0; }
+.md li.md-task { list-style: none; margin-left: -1.2em; }
+.md li.md-task input { margin: 0 .45em 0 0; vertical-align: -1px; }
+.md li.md-done > .md-task-text { opacity: .6; text-decoration: line-through; }
+.md hr { border: 0; border-top: 1px solid var(--color-border-primary, rgba(128,128,128,0.3)); margin: 1em 0; }
+.md blockquote {
+  margin: 0 0 .75em;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--color-border-primary, rgba(128,128,128,0.4));
+  opacity: .9;
+}
+.md code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: .9em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--color-background-secondary, rgba(128,128,128,0.14));
+}
+.md pre {
+  margin: 0 0 .75em;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid var(--color-border-primary, rgba(128,128,128,0.22));
+  background: var(--color-background-secondary, rgba(128,128,128,0.08));
+}
+.md pre code { padding: 0; background: transparent; font-size: 12px; line-height: 1.5; white-space: pre; }
+.md pre[data-lang]::before { content: attr(data-lang); display: block; font-size: 10px; opacity: .6; margin-bottom: 4px; }
+.md .md-math { font-style: italic; }
+.md a, .md .md-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  font: inherit;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+}
+.md .md-link.md-missing { opacity: .55; text-decoration-style: dashed; cursor: default; }
+.md .md-embed { opacity: .8; font-size: .95em; }
+.md mark { background: rgba(255, 208, 0, 0.35); color: inherit; padding: 0 2px; border-radius: 3px; }
+.md .md-tag { font-size: .9em; padding: 0 5px; border-radius: 8px; border: 1px solid var(--color-border-primary, rgba(128,128,128,0.3)); }
+.md-table-wrap { overflow-x: auto; margin: 0 0 .75em; }
+.md table { border-collapse: collapse; font-size: .95em; }
+.md th, .md td { border: 1px solid var(--color-border-primary, rgba(128,128,128,0.3)); padding: 3px 8px; text-align: left; }
+.md th { font-weight: 600; background: var(--color-background-secondary, rgba(128,128,128,0.1)); }
+.md-callout {
+  margin: 0 0 .75em;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border-left: 3px solid var(--color-text-primary, CanvasText);
+  background: var(--color-background-secondary, rgba(128,128,128,0.1));
+}
+.md-callout-title { font-weight: 600; margin-bottom: 2px; }
+.daily-textarea { min-height: 72px; }
+.action-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+label.field { display: block; margin-bottom: 8px; font-size: 12px; font-weight: 500; }
+label.field input, label.field textarea, label.field select {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 9px;
+}
+textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
+#status {
+  font-size: 12px;
+  opacity: 0.85;
+  margin: 0 0 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.companion-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 8px 0;
+  border-top: 1px solid var(--color-border-primary, rgba(128,128,128,0.18));
+}
+.companion-row:first-child { border-top: 0; }
+.companion-name { flex: 1 1 8rem; font-weight: 600; overflow-wrap: anywhere; }
+.companion-row input { flex: 2 1 12rem; padding: 6px 8px; }
+.companion-row button { padding: 5px 9px; }
+#add-by-path { margin: 0 0 12px; font-size: 12px; }
+#add-by-path .card { margin: 8px 0 0; }
+.confirm-box p { margin: 0; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M5 17a3 3 0 0 1 3-3h11"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L18 10l-4-4L4 16z"/><path d="M13 7l4 4"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 4v-4H7a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-7z"/><path d="M11 13l9-9"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></symbol>
+</svg>
+
+<header class="topbar">
+  <label class="vault-pick">
+    <svg class="i"><use href="#i-book"/></svg>
+    <select id="vault-select" disabled data-title-zh="知识库" data-title-en="Vault"></select>
+    <svg class="i chev"><use href="#i-chevron-down"/></svg>
+  </label>
+  <button id="btn-refresh" class="icon-btn" type="button" disabled data-title-zh="刷新索引" data-title-en="Refresh index"><svg class="i"><use href="#i-refresh"/></svg></button>
+  <button id="btn-pick-vault" class="icon-btn" type="button" disabled data-title-zh="添加知识库" data-title-en="Add vault"><svg class="i"><use href="#i-plus"/></svg></button>
+  <button id="btn-settings" class="icon-btn" type="button" aria-expanded="false" aria-controls="settings-panel" data-title-zh="设置：写入规则、伙伴文件夹、按路径添加" data-title-en="Settings: write rules, partner folders, add by path"><svg class="i"><use href="#i-sliders"/></svg></button>
+</header>
+
+<section id="settings-panel" class="settings hidden">
+  <p id="execution-origin" class="help" data-en="This workbench accesses the vault on the computer running the plugin.">此工作台读写运行插件的电脑上的知识库。</p>
+  <details id="add-by-path">
+    <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Not at the vault computer? Add a vault by its path">不在知识库所在电脑前？按路径添加知识库</span></summary>
+    <form id="path-form" class="card">
+      <label class="field"><span data-en="Full path of the vault folder on the vault computer">知识库所在电脑上的文件夹完整路径</span>
+        <input id="vault-path-input" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="/Users/name/Documents/My Vault">
+      </label>
+      <div class="action-bar"><button id="btn-check-path" type="submit" disabled data-en="Check folder">检查路径</button></div>
+    </form>
+    <div id="path-confirm" class="card confirm-box hidden">
+      <p id="path-confirm-text" role="status"></p>
+      <div class="action-bar">
+        <button id="btn-path-confirm" class="btn-primary" type="button" data-en="Add this vault">确认添加</button>
+        <button id="btn-path-cancel" type="button" data-en="Cancel">取消</button>
+      </div>
+    </div>
+  </details>
+  <details id="vault-write-settings">
+    <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Vault write rules">知识库写入规则</span></summary>
+    <form id="vault-policy-form" class="card">
+      <label class="field"><input id="vault-read-only" type="checkbox"> <span data-en="Read-only vault">只读知识库</span></label>
+      <label class="field"><span data-en="Write access">写入范围</span>
+        <select id="vault-write-scope">
+          <option value="all" data-en="Entire vault">全库</option>
+          <option value="folders" data-en="Selected folders only">仅指定目录</option>
+        </select>
+      </label>
+      <label id="vault-folders-label" class="field hidden"><span data-en="Vault-relative folders, one per line">库内相对目录，每行一个</span>
+        <textarea id="vault-write-folders" rows="3" maxlength="7712" placeholder="Inbox&#10;Daily"></textarea>
+        <small data-en="An empty list blocks all writes.">留空时禁止写入所有目录。</small>
+      </label>
+      <button id="btn-save-policy" type="submit" data-en="Save write rules">保存规则</button>
+    </form>
+    <div id="policy-confirm" class="card confirm-box hidden">
+      <p id="policy-confirm-text" role="status"></p>
+      <div class="action-bar">
+        <button id="btn-policy-confirm" class="btn-primary" type="button" data-en="Confirm and save">确认保存</button>
+        <button id="btn-policy-cancel" type="button" data-en="Cancel">取消</button>
+      </div>
+    </div>
+  </details>
+  <details id="companion-settings">
+    <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Partner folders">伙伴专属文件夹</span></summary>
+    <div class="card">
+      <p id="companion-help" class="help"></p>
+      <div id="companion-list"></div>
+    </div>
+  </details>
+</section>
+
+<p id="status" role="status">正在连接 Cindy…</p>
+<section id="write-recovery" class="card hidden">
+  <p id="recovery-target" class="help"></p>
+  <p id="recovery-status" class="help" role="status"></p>
+  <div class="action-bar">
+    <button id="btn-check-write" type="button" data-en="Check save result">检查保存结果</button>
+    <button id="btn-retry-write" class="hidden" type="button" data-en="Retry this save">重试这次保存</button>
+    <button id="btn-dismiss-write" class="hidden" type="button" data-en="I checked the note">已核对目标笔记</button>
+  </div>
+</section>
+<section id="empty-vault" class="empty-state hidden">
+  <h2 class="reader-title" data-en="Choose a vault to get started">选择一个知识库开始</h2>
+  <p class="help" data-en="Choose a vault above or add a folder from the computer running the plugin.">从上方选择知识库，或添加插件运行电脑上的文件夹。</p>
+</section>
+
+<nav class="tabs" aria-label="Obsidian">
+  <button class="tab-btn active" data-tab="browse" aria-controls="panel-browse" aria-pressed="true" type="button"><svg class="i"><use href="#i-folder"/></svg><span data-en="Browse">浏览</span></button>
+  <button class="tab-btn hidden" data-tab="capture" aria-controls="panel-capture" aria-pressed="false" type="button"><svg class="i"><use href="#i-edit"/></svg><span data-en="Save">保存</span></button>
+  <button class="tab-btn" data-tab="daily" aria-controls="panel-daily" aria-pressed="false" type="button"><svg class="i"><use href="#i-calendar"/></svg><span data-en="Daily">日记</span></button>
+</nav>
+
+<section id="panel-browse" class="hidden">
+  <div id="browse-main">
+    <form id="search-form" class="searchbox" role="search">
+      <svg class="i"><use href="#i-search"/></svg>
+      <input id="search-input" type="search" maxlength="200" autocomplete="off">
+      <button id="btn-clear-search" class="icon-btn small hidden" type="button" data-title-zh="清除搜索" data-title-en="Clear search"><svg class="i"><use href="#i-x"/></svg></button>
+      <button type="submit" class="sr-only" data-en="Search">搜索</button>
+    </form>
+    <div id="vault-stats" class="meta-line"></div>
+    <div id="search-section" class="hidden">
+      <div class="section-head"><h2 id="list-heading" class="section-title"></h2></div>
+      <div id="note-list" class="note-list"></div>
+      <button id="btn-next-search" class="more-btn hidden" type="button" data-en="Load more results">加载更多结果</button>
+    </div>
+    <div id="tree-section">
+      <details id="recent-section" open>
+        <summary class="section-head fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><svg class="i"><use href="#i-clock"/></svg><span class="section-title" data-en="Recently edited">最近修改</span></summary>
+        <div id="recent-list" class="note-list"></div>
+      </details>
+      <div class="section-head">
+        <svg class="i"><use href="#i-folder"/></svg><h2 class="section-title" data-en="All notes">全部笔记</h2>
+        <span class="spacer"></span>
+        <button id="btn-new-note" class="btn-ghost small" type="button"><svg class="i"><use href="#i-plus"/></svg><span data-en="New note">新建笔记</span></button>
+      </div>
+      <div id="tree" class="tree" role="tree"></div>
+    </div>
+  </div>
+
+  <div id="note-preview" class="reader hidden">
+    <div class="reader-bar">
+      <button id="btn-back" class="btn-ghost" type="button" data-title-zh="返回目录" data-title-en="Back to notes"><svg class="i"><use href="#i-back"/></svg><span data-en="Back">返回</span></button>
+      <span class="spacer"></span>
+      <button id="save-state" class="save-state hidden" type="button" disabled role="status" aria-live="polite"></button>
+      <button id="btn-ask" class="btn-ghost" type="button" data-title-zh="选中一段文字后，就这部分内容向伙伴提问；没选则针对整篇笔记" data-title-en="Ask a partner about the selected text, or about the whole note if nothing is selected"><svg class="i"><use href="#i-chat"/></svg><span data-en="Ask">问伙伴</span></button>
+      <button id="btn-insert-draft" class="btn-ghost icon-only" type="button" data-title-zh="在输入框插入这篇笔记的引用" data-title-en="Insert a reference to this note in the draft"><svg class="i"><use href="#i-link"/></svg><span class="sr-only" data-en="Cite">引用</span></button>
+      <button id="btn-open-obs" class="btn-ghost icon-only" type="button" data-title-zh="在知识库所在电脑打开 Obsidian" data-title-en="Open Obsidian on the vault computer"><svg class="i"><use href="#i-external"/></svg><span class="sr-only">Obsidian</span></button>
+    </div>
+    <article class="reader-article">
+      <div id="prev-path" class="crumbs"></div>
+      <h1 id="prev-title" class="reader-title"></h1>
+      <div id="prev-tags" class="tag-list"></div>
+      <div id="prev-links" class="meta-line"></div>
+      <div id="doc-notice" class="notice hidden" role="status"></div>
+      <div id="edit-conflict" class="notice hidden" role="alert">
+        <p data-en="This note was changed elsewhere on the same lines you edited, so your changes have not been saved.">这篇笔记在你改的同一处也被其他程序改动了，你的修改还没有保存。</p>
+        <div class="action-bar">
+          <button id="btn-keep-mine" type="button" data-en="Keep mine and save">保留我的并保存</button>
+          <button id="btn-load-disk" type="button" data-en="Use the version on disk">用磁盘上的版本</button>
+        </div>
+      </div>
+      <div id="doc" class="atomic-cm-editor"></div>
+      <details id="note-links" class="note-links hidden">
+        <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Linked notes">关联笔记</span></summary>
+        <div id="link-list" class="link-list"></div>
+      </details>
+    </article>
+  </div>
+</section>
+
+<section id="panel-capture" class="hidden">
+  <div id="save-receipt" class="card hidden">
+    <p id="saved-path" class="help"></p>
+    <div class="action-bar">
+      <button id="btn-view-saved" type="button" data-en="View saved note">查看已保存的笔记</button>
+      <button id="btn-open-saved" type="button" data-en="Open in Obsidian">在 Obsidian 中打开</button>
+      <button id="btn-edit-reply" class="hidden" type="button" data-en="Edit and save again">修改后另存</button>
+    </div>
+  </div>
+  <form id="capture-form">
+    <p id="capture-target" class="help"></p>
+    <p id="capture-source" class="help hidden" role="status"></p>
+    <label class="field"><span data-en="Path within the vault">库内相对路径</span>
+      <input id="cap-path" required placeholder="Inbox/Note.md" maxlength="240">
+    </label>
+    <label class="field"><span data-en="Save as">写入方式</span>
+      <select id="cap-mode">
+        <option value="create" data-en="Create note">新建笔记</option>
+        <option value="append" data-en="Append to note">追加到末尾</option>
+        <option value="append-heading" data-en="Append under a heading">追加到章节</option>
+      </select>
+    </label>
+    <label id="cap-heading-wrap" class="field hidden"><span data-en="Heading">章节标题</span>
+      <input id="cap-heading" disabled maxlength="120">
+    </label>
+    <label class="field"><span data-en="Tags (comma-separated)">标签（以逗号分隔）</span>
+      <input id="cap-tags" placeholder="project, Cindy" maxlength="200">
+    </label>
+    <label class="field"><span data-en="Markdown (supports [[wikilinks]])">Markdown 正文（支持 [[双链]]）</span>
+      <textarea id="cap-content" required maxlength="100000"></textarea>
+    </label>
+    <div class="action-bar">
+      <button id="btn-fill-context" type="button" data-en="Use message or selection">填入当前消息/选中文本</button>
+      <button id="btn-save-note" class="btn-primary" type="submit" data-en="Save note">保存到知识库</button>
+    </div>
+  </form>
+</section>
+
+<section id="panel-daily" class="hidden">
+  <div class="daily-head">
+    <svg class="i"><use href="#i-calendar"/></svg>
+    <h2 id="daily-title" class="reader-title small"></h2>
+    <button id="btn-load-daily" class="icon-btn" type="button" data-title-zh="刷新今日日记" data-title-en="Refresh today’s note"><svg class="i"><use href="#i-refresh"/></svg></button>
+  </div>
+  <div id="daily-body" class="daily-preview md"></div>
+  <form id="daily-form">
+    <label class="field"><span data-en="New entry or task">新记录或待办</span>
+      <textarea id="daily-input" class="daily-textarea" rows="3" maxlength="100000" required></textarea>
+    </label>
+    <div class="action-bar">
+      <button id="btn-daily-append" class="btn-primary" type="submit" data-en="Append entry">追加记录</button>
+      <button id="btn-daily-task" type="button" data-en="Add task">添加为待办 (- [ ])</button>
+    </div>
+  </form>
+</section>
+
+<button id="ask-pill" class="ask-pill hidden" type="button"><svg class="i"><use href="#i-chat"/></svg><span data-en="Ask a partner">问伙伴</span></button>
+
+<section id="ask-sheet" class="ask-sheet hidden" role="dialog" aria-labelledby="ask-title">
+  <header class="ask-head">
+    <svg class="i"><use href="#i-chat"/></svg>
+    <h2 id="ask-title" class="ask-title" data-en="Ask a partner">问伙伴</h2>
+    <select id="ask-companion" data-title-zh="选择伙伴" data-title-en="Choose a partner"></select>
+    <button id="btn-ask-close" class="icon-btn small" type="button" data-title-zh="关闭" data-title-en="Close"><svg class="i"><use href="#i-x"/></svg></button>
+  </header>
+  <div id="ask-body" class="ask-body">
+    <blockquote id="ask-quote" class="ask-quote hidden"></blockquote>
+    <div id="ask-thread" class="ask-thread" aria-live="polite"></div>
+  </div>
+  <p id="ask-note" class="ask-note hidden" role="status"></p>
+  <div id="ask-chips" class="ask-chips"></div>
+  <form id="ask-form" class="ask-form">
+    <textarea id="ask-input" rows="2" maxlength="4000"></textarea>
+    <button id="btn-ask-send" class="btn-primary" type="submit" data-title-zh="发送（⌘↵ / Ctrl+Enter）" data-title-en="Send (⌘↵ / Ctrl+Enter)"><svg class="i"><use href="#i-send"/></svg><span class="sr-only" data-en="Send">发送</span></button>
+  </form>
+</section>
+
+<script type="module" src="/ui/local-workbench.js"></script>
+</body>
+</html>

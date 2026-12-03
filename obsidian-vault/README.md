@@ -14,7 +14,7 @@ Work with your local Obsidian notes in Cindy, even when Obsidian is closed.
 
 ## Get Started
 
-Click **Obsidian Vault** in Cindy's sidebar. If your vault isn't listed, click **Add vault** and choose its folder.
+On the computer hosting your vault, open **More → Obsidian Local Workbench** in Cindy. Use **Obsidian Vault** for remote browsing and workbenches attached to tasks. If your vault isn't listed, click **Add vault** and choose its folder.
 
 Requires Cindy 0.1.146 or newer. Obsidian desktop integration requires Obsidian 1.15.1 or newer.
 

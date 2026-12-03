@@ -639,7 +639,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.1.6');
+  assert.equal(manifest.version, '1.1.7');
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
   assert.ok(manifest.whenToUse.length > 0 && manifest.whenToUse.length <= 300);
 
@@ -1252,4 +1252,63 @@ test('open notes are checked cheaply, and wiki links resolve to the notes they n
   assert.equal(byTarget['Other/Twin'].path, 'Other/Twin.md');
   assert.equal((await request('resolve_links', { targets: ['x', 5, null] })).links.length, 1);
   assert.deepEqual((await request('resolve_links', { targets: 'nope' })).links, []);
+});
+
+test('the native workbench uses its own channel and enforces write rules', { timeout: 5000 }, async (t) => {
+  const vm = require('node:vm');
+  const { vault, request, read } = await confirmationFixture(t, 'obsidian-local-workbench-');
+  await fs.writeFile(path.join(vault, 'Local.md'), '# Local\n');
+  const channels = new Map();
+  let settings = { custom_vaults: [vault], default_vault: vault };
+  let resolveReply;
+  const workerCalls = [];
+  class NativeChannel {
+    constructor(name) {
+      channels.set(name, this);
+    }
+
+    postMessage(message) {
+      resolveReply(message.result);
+    }
+  }
+  vm.runInNewContext(await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8'), {
+    BroadcastChannel: NativeChannel,
+    cindy: {
+      onHostMessage() {},
+      send: async () => assert.fail('native responses must stay on the local channel'),
+      node: {
+        async request({ method, params, callId }) {
+          assert.equal(callId, undefined);
+          workerCalls.push(method);
+          const data = await request(method, JSON.parse(JSON.stringify(params)));
+          return typeof data === 'string' ? { ok: false, data: { errorCode: data } } : { ok: true, result: data };
+        },
+      },
+    },
+    fetch: async () => ({ ok: true, json: async () => settings }),
+  });
+  const channel = channels.get('obsidian-local-workbench-v1');
+  const call = (tool, args = {}) => new Promise((resolve) => {
+    resolveReply = resolve;
+    channel.onmessage({ data: { kind: 'request', id: require('node:crypto').randomUUID(), tool, args } });
+  });
+
+  const status = (await call('vault_status')).structuredContent;
+  assert.equal(status.rootListing.entries.some((entry) => entry.path === 'Local.md'), true);
+  assert.equal(status.obsidianCli, undefined);
+  assert.deepEqual(workerCalls, ['vault_status']);
+  const opened = (await call('open_note_editor', { path: 'Local.md' })).structuredContent;
+  assert.equal(opened.source.source, '# Local\n');
+  const attempt = { path: 'Local.md', content: '# New\n', expectedMtimeMs: opened.source.mtimeMs };
+  assert.equal((await call('write_note', { ...attempt, mode: 'overwrite' })).structuredContent.errorCode, 'LOCAL_TOOL_NOT_AVAILABLE');
+  assert.equal((await call('delete_note', { path: 'Local.md' })).structuredContent.errorCode, 'LOCAL_TOOL_NOT_AVAILABLE');
+  assert.equal((await read('Local.md')), '# Local\n');
+
+  // A changed write policy takes effect even while reads still have cached settings.
+  settings = { ...settings, vault_write_policies: { [await fs.realpath(vault)]: { readOnly: true, writeFolders: null } } };
+  assert.equal((await call('save_note_source', attempt)).structuredContent.errorCode, 'VAULT_READ_ONLY');
+  assert.equal((await read('Local.md')), '# Local\n');
+  delete settings.vault_write_policies;
+  assert.equal((await call('save_note_source', attempt)).structuredContent.action, 'edited');
+  assert.equal((await read('Local.md')), '# New\n');
 });

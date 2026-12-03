@@ -94,4 +94,5 @@ let notices = readFileSync(noticesPath, 'utf8');
 const block = /<!-- editor-notices:start -->[\s\S]*<!-- editor-notices:end -->/;
 notices = block.test(notices) ? notices.replace(block, () => section) : notices.trimEnd() + '\n\n' + section + '\n';
 writeFileSync(noticesPath, notices);
+await import('../build-local-workbench.mjs');
 console.log(`built note editor: ${(script.length / 1024).toFixed(0)} KB script, ${(css.length / 1024).toFixed(0)} KB styles, ${packages.size} packages`);

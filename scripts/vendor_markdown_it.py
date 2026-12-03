@@ -9,6 +9,7 @@ The page cannot load scripts from elsewhere, so the library is pasted into ui/pa
 import hashlib
 import pathlib
 import re
+import subprocess
 import sys
 
 bundle, expected, version = sys.argv[1:4]
@@ -35,4 +36,5 @@ else:
         sys.exit('could not find the module script')
     html = html.replace(marker, block + marker, 1)
 page.write_text(html, encoding='utf-8')
+subprocess.run(['node', str(pathlib.Path(__file__).with_name('build-local-workbench.mjs'))], check=True)
 print('inlined markdown-it', version, len(text), 'bytes')

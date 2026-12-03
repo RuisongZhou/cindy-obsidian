@@ -2,6 +2,7 @@
   "name": "Obsidian 보관함",
   "description": "Cindy에서 로컬 Obsidian 노트를 다룹니다. 검색·인용, 링크 탐색, 데일리 노트, 대화 저장, Canvas 편집을 지원합니다.",
   "whenToUse": "로컬 Obsidian 보관함에서 폴더 탐색, 노트 검색·읽기, 생성·편집·문자열 교체·휴지통 이동, 태그 및 프런트매터 관리, 데일리 노트 기록, 링크·고립 노트 분석, Canvas 편집, 또는 작업대 및 데스크톱 Obsidian 실행이 필요할 때 사용합니다.",
+  "mainView": { "title": "Obsidian 로컬 작업대" },
   "tools": {
     "vault_status": {
       "description": "등록된 보관함 목록, 쓰기 규칙, Obsidian CLI 상태, 선택한 보관함의 요약 통계(노트·링크·미완료 작업 수, 주요 태그, 최근 노트)를 확인합니다. 파트너 대화에서는 해당 파트너 전용 폴더(summary.defaultFolder)도 반환합니다. 전체 태그 목록은 list_tags를 사용하세요."

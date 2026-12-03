@@ -18,7 +18,7 @@
 需要 Cindy 0.1.146 或更新版本；与 Obsidian 桌面端联动需要 Obsidian 1.15.1 或更新版本。
 
 1. 从 [Releases](https://github.com/RuisongZhou/cindy-obsidian/releases) 下载 `.cindy` 安装包，在 Cindy 的「插件」页导入。
-2. 点击左侧栏的 **Obsidian 知识库**。如果没有看到你的知识库，点击 **添加知识库** 选择笔记文件夹。首次使用建议先用测试库。
+2. 在知识库所在的电脑上打开左侧栏的 **更多 → Obsidian 本机工作台**。远程浏览或从任务进入时继续使用 **Obsidian 知识库**。如果没有看到你的知识库，点击 **添加知识库** 选择笔记文件夹。首次使用建议先用测试库。
 
 从源码安装：克隆本仓库后，让 Cindy 把 `obsidian-vault/` 打包并安装为本地开发插件。
 
@@ -42,6 +42,7 @@ obsidian-vault/
 tests/                单元测试
 scripts/
 ├── editor/           笔记编辑器（CodeMirror 6）的构建，产物内联进 ui/page.html
+├── build-local-workbench.mjs  从 ui/page.html 生成本机工作台
 └── vendor_markdown_it.py  内联 markdown-it
 ```
 
@@ -58,6 +59,8 @@ node --test tests/worker.test.cjs
 ```bash
 cd scripts/editor && npm ci --ignore-scripts && npm run build
 ```
+
+修改 `ui/page.html` 后运行 `node scripts/build-local-workbench.mjs`，确保本机页面与 MCP 工作台同步。
 
 打包：在 Cindy 中调用 `ghost_forge_pack({ dir: "<绝对路径>/obsidian-vault" })`。
 

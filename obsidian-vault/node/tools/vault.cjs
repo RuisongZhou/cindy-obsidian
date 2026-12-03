@@ -65,7 +65,8 @@ const handlers = {
   async vault_status(params = {}) {
     const settings = params.settings || {};
     const vaults = discoverVaults(settings);
-    const cli = await detectObsidianCli();
+    const workbench = params._workbench === true;
+    const cli = workbench ? null : await detectObsidianCli();
     let activeVault = null;
     let activeVaultError = null;
     try {
@@ -127,13 +128,14 @@ const handlers = {
       writePolicy: activeVault ? vaultWritePolicy(activeVault, settings) : null,
       activeVaultError,
       vaults: vaults.map((v) => ({ id: v.id, name: v.name, path: v.path, open: v.open, source: v.source, exists: v.exists })),
-      obsidianCli: {
+      ...(workbench ? {} : { obsidianCli: {
         ...cli,
         // Whether link, tag and daily-note queries for the active vault go through Obsidian itself.
         activeVaultQueries: activeVault
           ? await withObsidianCli(activeVault, async () => true).then((r) => (r.ok ? { usable: true } : { usable: false, reason: r.reason }))
           : { usable: false, reason: 'NO_ACTIVE_VAULT' },
-      },
+      } }),
+      ...(workbench && activeVault ? { rootListing: await listVaultDirectory(activeVault.path, '', 1, '.md') } : {}),
       summary,
     };
   },

@@ -1587,7 +1587,7 @@ ${f}${b}`;return i.dispatch({changes:{from:n,to:n,insert:w},selection:x.cursor(n
 <script type="module">
 import { App } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Obsidian Vault', version: '1.1.6' }, {}, { autoResize: true });
+const app = new App({ name: 'Obsidian Vault', version: '1.1.7' }, {}, { autoResize: true });
 const $ = (selector) => document.querySelector(selector);
 const controller = new AbortController();
 const themeVariable = /^--(?:color|font|border|radius|shadow|spacing|surface|text|bg)-[a-z0-9-]+$/i;
@@ -1936,11 +1936,12 @@ function supportsViewState() {
 }
 
 function persistPendingWrite(write) {
-  if (!supportsViewState()) return Promise.resolve();
+  if (!app.storePendingWrite && !supportsViewState()) return Promise.resolve();
   const state = write ? {
     version: 1,
     write: { key: write.key, method: write.method, vault: write.vault, vaultName: write.vaultName, target: write.target, inputHash: write.inputHash },
   } : null;
+  if (app.storePendingWrite) return app.storePendingWrite(state);
   return new Promise((resolve, reject) => {
     const id = 'obsidian-write-' + crypto.randomUUID();
     const timer = setTimeout(() => {
@@ -1961,8 +1962,7 @@ function persistPendingWrite(write) {
 }
 
 function restorePendingWrite() {
-  if (!supportsViewState()) return;
-  const state = app.getHostContext()?.['cindy/view-state'];
+  const state = app.readPendingWrite ? app.readPendingWrite() : supportsViewState() ? app.getHostContext()?.['cindy/view-state'] : null;
   const write = state?.write;
   if (state?.version === 1 && ['write_note', 'daily_note'].includes(write?.method) &&
       /^[0-9a-f-]{36}$/i.test(write.key) && typeof write.vault === 'string' &&
@@ -2505,13 +2505,14 @@ async function toggleFolder(folder) {
 }
 
 // Reloads the root and any folders the user left open, e.g. after a refresh or a vault switch.
-async function reloadTree() {
+async function reloadTree(rootListing) {
   const seq = ++treeRequest;
   treeEntries = new Map();
+  if (rootListing) treeEntries.set('', { entries: rootListing.entries, truncated: Boolean(rootListing.truncated) });
   renderTree();
   if (!vault) return;
   const vaultId = vault.id;
-  const folders = ['', ...treeOpen];
+  const folders = rootListing ? [...treeOpen] : ['', ...treeOpen];
   await Promise.all(folders.map((folder) => loadFolder(folder, vaultId, seq)));
   if (seq !== treeRequest) return;
   for (const folder of [...treeOpen]) if (treeEntries.get(folder)?.error) treeOpen.delete(folder);
@@ -3658,7 +3659,7 @@ function applyStatus(data) {
   recentNotes = data.summary?.recentNotes ?? [];
   renderVaultStats(data.summary);
   showRecent();
-  void reloadTree();
+  void reloadTree(data.rootListing);
   updateTarget();
 }
 
