@@ -1,7 +1,9 @@
 // Read-only note tools: search, read, tag statistics and the link graph.
 
+const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
 const { makeError } = require('../lib/errors.cjs');
 const { extractNoteMetadata, selectNoteRange } = require('../lib/markdown.cjs');
 const { comparePaths, normalizeRelPath, resolveSafeVaultTarget } = require('../lib/paths.cjs');
@@ -9,6 +11,88 @@ const { bodyMatches, searchPageOffset } = require('../lib/search.cjs');
 const { readStrictUtf8File } = require('../lib/vault-files.cjs');
 const { scanVaultIndex } = require('../lib/vault-index.cjs');
 const { resolveVault, withObsidianCli, vaultRef } = require('../lib/vaults.cjs');
+
+async function loadNote(params) {
+  const { vault } = resolveVault(params);
+  const idx = await scanVaultIndex(vault.path);
+  const hasExplicitPath = typeof params.path === 'string' && params.path.trim() !== '';
+  const hasTitle = typeof params.title === 'string' && params.title.trim() !== '';
+  if (!hasExplicitPath && !hasTitle) {
+    throw makeError('MISSING_NOTE_TARGET', '请提供要读取的笔记 path（精确相对路径）或 title（笔记标题 / 别名 / 双链名）。');
+  }
+
+  const blockLink = !hasExplicitPath
+    ? /^\[\[([^#|\]]+)#\^([A-Za-z0-9-]+)(?:\|[^\]]*)?\]\]$/.exec(params.title.trim())
+    : null;
+  let targetInfo;
+  let ambiguousCandidates = [];
+  if (hasExplicitPath) {
+    // Explicit path is strictly resolved without fuzzy title/alias guessing!
+    targetInfo = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md', mustExist: true });
+  } else {
+    const { note, ambiguous } = idx.resolveLinkTarget(blockLink?.[1] ?? params.title);
+    if (ambiguous.length > 1) {
+      throw makeError(
+        'AMBIGUOUS_NOTE_TITLE',
+        '存在多篇同名或同别名笔记 "' + params.title + '"，请改传精确 path 参数: ' + ambiguous.join(', ')
+      );
+    }
+    if (!note) {
+      throw makeError('NOTE_NOT_FOUND', '未在知识库 "' + vault.name + '" 中找到标题为 "' + params.title + '" 的笔记。');
+    }
+    ambiguousCandidates = ambiguous;
+    targetInfo = resolveSafeVaultTarget(vault.path, note.path, { requiredExt: '.md', mustExist: true });
+  }
+
+  const file = await readStrictUtf8File(targetInfo.abs);
+  const meta = extractNoteMetadata(file.text);
+
+  const noteFolder = path.posix.dirname(targetInfo.rel) === '.' ? '' : path.posix.dirname(targetInfo.rel);
+  const backlinks = idx.backlinksMap.get(targetInfo.rel) || [];
+  const outlinks = [...meta.wikilinks.map((w) => ({ ...w, embed: false })), ...meta.embeds.map((e) => ({ ...e, embed: true }))].map((wl) => {
+    const { note: tNote, ambiguous } = idx.resolveLinkTarget(wl.target, noteFolder);
+    return {
+      target: wl.target,
+      embed: wl.embed,
+      resolvedPath: tNote ? tNote.path : null,
+      exists: Boolean(tNote),
+      ambiguousPaths: ambiguous.length > 1 ? ambiguous : undefined,
+      heading: wl.heading,
+      alias: wl.alias,
+    };
+  });
+
+  const note = {
+    path: targetInfo.rel,
+    title: path.basename(targetInfo.rel, '.md'),
+    tags: meta.tags,
+    outlinks,
+    backlinks,
+  };
+  return { vault, targetInfo, file, meta, blockLink, ambiguousCandidates, note };
+}
+
+function limitNoteContent(text, maxChars) {
+  const truncated = text.length > maxChars;
+  const content = truncated ? text.slice(0, maxChars) + '\n\n…[内容已按 maxChars 截断]' : text;
+  return { content, truncated };
+}
+
+function formatNoteSource(vault, target, { text, hasBom, stat }) {
+  const crlfLines = (text.match(/\r\n/g) || []).length;
+  const lfLines = (text.match(/(?<!\r)\n/g) || []).length;
+  return {
+    vault: vaultRef(vault),
+    path: target.rel,
+    source: text,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    lineEnding: crlfLines && lfLines ? 'mixed' : crlfLines ? 'crlf' : 'lf',
+    crlfLines,
+    lfLines,
+    hasBom,
+  };
+}
 
 const handlers = {
   async search_notes(params = {}) {
@@ -110,67 +194,15 @@ const handlers = {
   },
 
   async read_note(params = {}) {
-    const { vault } = resolveVault(params);
-    const idx = await scanVaultIndex(vault.path);
-    const hasExplicitPath = typeof params.path === 'string' && params.path.trim() !== '';
-    const hasTitle = typeof params.title === 'string' && params.title.trim() !== '';
-    if (!hasExplicitPath && !hasTitle) {
-      throw makeError('MISSING_NOTE_TARGET', '请提供要读取的笔记 path（精确相对路径）或 title（笔记标题 / 别名 / 双链名）。');
-    }
-
-    const blockLink = !hasExplicitPath
-      ? /^\[\[([^#|\]]+)#\^([A-Za-z0-9-]+)(?:\|[^\]]*)?\]\]$/.exec(params.title.trim())
-      : null;
-    let targetInfo;
-    let ambiguousCandidates = [];
-    if (hasExplicitPath) {
-      // Explicit path is strictly resolved without fuzzy title/alias guessing!
-      targetInfo = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md', mustExist: true });
-    } else {
-      const { note, ambiguous } = idx.resolveLinkTarget(blockLink?.[1] ?? params.title);
-      if (ambiguous.length > 1) {
-        throw makeError(
-          'AMBIGUOUS_NOTE_TITLE',
-          '存在多篇同名或同别名笔记 "' + params.title + '"，请改传精确 path 参数: ' + ambiguous.join(', ')
-        );
-      }
-      if (!note) {
-        throw makeError('NOTE_NOT_FOUND', '未在知识库 "' + vault.name + '" 中找到标题为 "' + params.title + '" 的笔记。');
-      }
-      ambiguousCandidates = ambiguous;
-      targetInfo = resolveSafeVaultTarget(vault.path, note.path, { requiredExt: '.md', mustExist: true });
-    }
-
-    const { text: raw, stat } = await readStrictUtf8File(targetInfo.abs);
-    const meta = extractNoteMetadata(raw);
-
+    const { vault, file: { stat }, meta, blockLink, ambiguousCandidates, note } = await loadNote(params);
     const scope = selectNoteRange(meta.body, { ...params, blockId: params.blockId ?? blockLink?.[2] });
-    let content = scope.content;
     const selectedHeading = scope.type === 'heading' ? params.heading?.trim() || scope.path.at(-1) : null;
-
     const maxChars = Math.min(Math.max(Number(params.maxChars) || 40000, 500), 120000);
-    const truncated = content.length > maxChars;
-    if (truncated) content = content.slice(0, maxChars) + '\n\n…[内容已按 maxChars 截断]';
-
-    const noteFolder = path.posix.dirname(targetInfo.rel) === '.' ? '' : path.posix.dirname(targetInfo.rel);
-    const backlinks = idx.backlinksMap.get(targetInfo.rel) || [];
-    const outlinks = [...meta.wikilinks.map((w) => ({ ...w, embed: false })), ...meta.embeds.map((e) => ({ ...e, embed: true }))].map((wl) => {
-      const { note: tNote, ambiguous } = idx.resolveLinkTarget(wl.target, noteFolder);
-      return {
-        target: wl.target,
-        embed: wl.embed,
-        resolvedPath: tNote ? tNote.path : null,
-        exists: Boolean(tNote),
-        ambiguousPaths: ambiguous.length > 1 ? ambiguous : undefined,
-        heading: wl.heading,
-        alias: wl.alias,
-      };
-    });
+    const { content, truncated } = limitNoteContent(scope.content, maxChars);
 
     return {
       vault: vaultRef(vault),
-      path: targetInfo.rel,
-      title: path.basename(targetInfo.rel, '.md'),
+      ...note,
       mtime: stat.mtime.toISOString(),
       mtimeMs: stat.mtimeMs,
       size: stat.size,
@@ -179,13 +211,53 @@ const handlers = {
       selectedBlock: scope.type === 'block' ? scope.id : undefined,
       truncated,
       frontmatter: meta.frontmatter,
-      tags: meta.tags,
       headings: meta.headings,
       tasks: meta.tasks,
-      outlinks,
-      backlinks,
       ambiguousCandidates: ambiguousCandidates.length ? ambiguousCandidates : undefined,
       content,
+    };
+  },
+
+  // The editor opens with the source and link metadata from the same file read.
+  async open_note_editor(params = {}) {
+    const { vault, targetInfo, file, meta, blockLink, note } = await loadNote(params);
+    if (blockLink) selectNoteRange(meta.body, { blockId: blockLink[2] });
+    if (file.stat.size > MAX_EDIT_NOTE_BYTES) {
+      return { note, source: null, preview: limitNoteContent(meta.body, 25000).content };
+    }
+    return { note, source: formatNoteSource(vault, targetInfo, file) };
+  },
+
+  // The full file text for the workbench editor, with the modification time that a later save must match.
+  async read_note_source(params = {}) {
+    const { vault } = resolveVault(params);
+    const target = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md', mustExist: true });
+    // The workbench checks open notes every few seconds: when the file still has the time and size it
+    // already has, say so instead of sending the whole text again.
+    if (Number.isFinite(params.knownMtimeMs)) {
+      const current = await fsp.lstat(target.abs);
+      if (current.isFile() && !current.isSymbolicLink() && Math.abs(current.mtimeMs - params.knownMtimeMs) <= 1 &&
+          (params.knownSize === undefined || params.knownSize === current.size)) {
+        return { vault: vaultRef(vault), path: target.rel, unchanged: true, mtimeMs: current.mtimeMs, size: current.size };
+      }
+    }
+    const file = await readStrictUtf8File(target.abs, MAX_EDIT_NOTE_BYTES);
+    return formatNoteSource(vault, target, file);
+  },
+
+  // Which notes [[wiki links]] written in a note point to, for the workbench editor.
+  async resolve_links(params = {}) {
+    const { vault } = resolveVault(params);
+    const idx = await scanVaultIndex(vault.path);
+    const from = typeof params.from === 'string' && params.from ? normalizeRelPath(params.from, '.md') : '';
+    const folder = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
+    const targets = (Array.isArray(params.targets) ? params.targets : []).filter((target) => typeof target === 'string').slice(0, 40);
+    return {
+      vault: vaultRef(vault),
+      links: targets.map((target) => {
+        const { note, ambiguous } = idx.resolveLinkTarget(target.slice(0, 300), folder);
+        return { target, path: note ? note.path : null, ambiguous: ambiguous.length > 1 };
+      }),
     };
   },
 

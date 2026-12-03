@@ -8,6 +8,7 @@ const MAX_TOTAL_INDEX_BYTES = 32 * 1024 * 1024;
 const MAX_SCAN_MS = 10000;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_LIST_ENTRIES = 1000;
+const MAX_EDIT_NOTE_BYTES = 1024 * 1024;
 const MARKDOWN_FILE_EXTS = new Set(['.md', '.markdown']);
 
 module.exports = {
@@ -19,5 +20,6 @@ module.exports = {
   MAX_SCAN_MS,
   MAX_READ_FILE_BYTES,
   MAX_LIST_ENTRIES,
+  MAX_EDIT_NOTE_BYTES,
   MARKDOWN_FILE_EXTS,
 };

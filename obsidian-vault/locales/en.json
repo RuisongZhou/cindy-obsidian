@@ -352,6 +352,30 @@
         }
       }
     },
+    "open_note_editor": {
+      "description": "Workbench only: read note text, modification time, tags, and links in one request. Notes over 1 MB return a read-only preview."
+    },
+    "read_note_source": {
+      "description": "Workbench only: read the full text of a note (including frontmatter) and its modification time for editing in the workbench. Notes over 1 MB are refused. Models should use read_note."
+    },
+    "resolve_links": {
+      "description": "Workbench only: tell which note each [[wiki link]] written in a note points to, so the editor can tell working links from missing ones. Models should use read_note or graph_links."
+    },
+    "save_note_source": {
+      "description": "Workbench only: save the full text a user edited in the workbench editor back to an existing note, byte for byte. It requires the modification time from the read and refuses to save if the note changed meanwhile. Models should use write_note or replace_in_note."
+    },
+    "list_chat_companions": {
+      "description": "Workbench only: list the partners you can chat with, the partner that owns the current conversation (if any), and whether their replies can be read, so a user can ask a partner about text selected in a note."
+    },
+    "ask_companion": {
+      "description": "Workbench only: after a user selects text in a note and asks about it, send the question together with the note path and the selected text to the chosen partner, who receives it in its own conversation. Models should not call this."
+    },
+    "companion_reply": {
+      "description": "Workbench only: check, read-only, whether the message previously sent to a partner has a reply yet."
+    },
+    "open_companion": {
+      "description": "Workbench only: open the chosen partner’s conversation in the main Cindy window."
+    },
     "write_receipt": {
       "description": "Workbench only: check read-only whether a previous note or daily note write request was saved.",
       "parameters": {

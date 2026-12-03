@@ -8,6 +8,7 @@
 
 - 输入 `@` 引用笔记，让 Cindy 结合笔记内容回答。
 - 一键保存 AI 回复，伙伴对话存入各自的专属文件夹。
+- 在侧栏按文件夹层级浏览笔记。点开就是实时预览的编辑器（像 Obsidian），改动自动保存，伙伴或其他程序改了笔记几秒内自动同步到面板里。选中一段文字就能向伙伴提问。
 - 搜索和修改笔记、管理标签、梳理双链、编辑 Canvas 白板。
 - 读取和记录今日日记。
 - 覆盖整篇笔记、替换整块白板或删除笔记前需要确认；知识库可设为只读或限定写入目录。
@@ -32,12 +33,16 @@ obsidian-vault/
 │   ├── tools/        工具实现
 │   ├── lib/          底层模块：路径安全、读写、解析、索引等
 │   └── *.cjs         写入回执、确认记录、Obsidian 命令行适配
-├── ui/               工作台页面
+├── ui/               工作台页面（内联了 markdown-it 和笔记编辑器）
+├── THIRD_PARTY_NOTICES.md  内联的第三方组件及许可
 ├── settings.html     设置页
 ├── skills/           斜杠指令
 ├── manual/           供 Cindy 查阅的使用手册
 └── locales/          多语言文案
 tests/                单元测试
+scripts/
+├── editor/           笔记编辑器（CodeMirror 6）的构建，产物内联进 ui/page.html
+└── vendor_markdown_it.py  内联 markdown-it
 ```
 
 依赖方向为 `tools/` → `lib/`。收件箱与伙伴文件夹规则只在 `node/lib/companion.cjs` 实现。
@@ -46,6 +51,12 @@ tests/                单元测试
 
 ```bash
 node --test tests/worker.test.cjs
+```
+
+改动编辑器（`scripts/editor/src`）后重新生成页面里的编辑器：
+
+```bash
+cd scripts/editor && npm ci --ignore-scripts && npm run build
 ```
 
 打包：在 Cindy 中调用 `ghost_forge_pack({ dir: "<绝对路径>/obsidian-vault" })`。

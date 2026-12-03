@@ -121,6 +121,101 @@ async function companionContext(sessionId, settings) {
   return folder ? { id: companion.id, name: companion.name, folder } : null;
 }
 
+// ---- Asking a partner about a passage of a note -------------------------------------------------
+const CHAT_QUESTION_MAX = 4000;
+const CHAT_QUOTE_MAX = 12000;
+const CHAT_ERRORS = {
+  PERMISSION_DENIED: '需要在插件详情里允许 Obsidian 知识库查看伙伴并向伙伴发送消息。',
+  TARGET_UNAVAILABLE: '这位伙伴现在不可用，请换一位或稍后再试。',
+  DELIVERY_REJECTED: '消息被 Cindy 拒绝，没有发送。',
+  DELIVERY_UNCERTAIN: '无法确认消息是否已送达。请先到这位伙伴的对话里查看，不要重复发送。',
+  TASK_BUSY: '伙伴正忙，请稍后再试。',
+  REQUEST_KEY_CONFLICT: '这条消息已经发过，内容不同的消息请重新发送。',
+};
+
+const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+const clipText = (text, max) => String(text ?? '').trim().slice(0, max);
+
+function timeMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+  const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+// What the partner is told: the question as the visible text, the note and passage as attached material.
+function buildPartnerMessage({ question, quote, notePath, noteTitle, vaultId, vaultName }) {
+  const text = question || (quote
+    ? '请解读我选中的这段内容：要点是什么，有哪些值得注意或存疑的地方？'
+    : '请阅读这篇笔记并概括要点。');
+  const lines = ['用户正在 Obsidian 知识库里阅读一篇笔记，并向你提问。'];
+  if (vaultName || vaultId) lines.push('知识库：' + clipText(vaultName, 120) + (vaultId ? '（ID：' + clipText(vaultId, 80) + '）' : ''));
+  if (notePath) lines.push('笔记：' + clipText(notePath, 300) + (noteTitle && noteTitle !== notePath ? '（标题：' + clipText(noteTitle, 120) + '）' : ''));
+  if (quote) {
+    lines.push('选中的内容：', ...quote.split(/\r?\n/).map((line) => '> ' + line));
+    lines.push('需要全文时，可以用 Obsidian 知识库插件的 read_note 读取上面这篇笔记。');
+  } else if (notePath) {
+    lines.push('没有选中具体段落，问题针对整篇笔记，可以用 Obsidian 知识库插件的 read_note 读取它。');
+  }
+  // A follow-up question carries no material: the partner already has it.
+  return { text, context: quote || notePath ? lines.join('\n') : '' };
+}
+
+// Finds the partner's answer to the message we sent, from its recent visible conversation.
+function findPartnerAnswer(messages, sentText, sentAt) {
+  const needle = squash(sentText).slice(0, 80);
+  if (!needle) return null;
+  let start = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === 'user' && timeMs(message.createdAt) >= sentAt - 60000 && squash(message.text).includes(needle)) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return null;
+  const replies = [];
+  for (const message of messages.slice(start + 1)) {
+    if (message?.role === 'user') break;
+    if (message?.role === 'assistant' && squash(message.text)) replies.push(message);
+  }
+  return replies;
+}
+
+async function partnerReplyState({ companionId, text, sentAt }) {
+  if (typeof cindy.companions?.list !== 'function') return { state: 'unsupported' };
+  try {
+    const { companions } = await cindy.companions.list();
+    const companion = (Array.isArray(companions) ? companions : []).find((item) => item?.id === companionId);
+    if (!companion) return { state: 'unavailable' };
+    if (companion.home?.online === false || companion.status === 'offline') return { state: 'offline' };
+    const phase = companion.activity?.phase;
+    if (phase === 'needs-interaction') return { state: 'needs-you', summary: companion.activity?.summary || '' };
+    const busy = phase === 'running' || companion.status === 'running';
+    const history = typeof cindy.companions.history === 'function'
+      ? (await cindy.companions.history({ companionId, limit: 20 }))?.history : null;
+    const replies = history && Array.isArray(history.messages) ? findPartnerAnswer(history.messages, text, sentAt) : null;
+    if (replies && replies.length && !busy) {
+      return {
+        state: 'replied',
+        reply: { text: clipText(replies.map((message) => message.text).join('\n\n'), 8000), truncated: replies.some((message) => message.truncated === true) },
+      };
+    }
+    if (replies) return { state: 'working', summary: companion.activity?.summary || '' };
+    // Our message is not in the history yet. If the partner is idle long after sending, fall back to its latest reply.
+    if (!busy && Date.now() - sentAt > 20000 && typeof cindy.companions.reply === 'function') {
+      const { reply } = (await cindy.companions.reply({ companionId })) || {};
+      if (reply?.text && timeMs(reply.createdAt) >= sentAt) {
+        return { state: 'replied', approximate: true, reply: { text: clipText(reply.text, 8000), truncated: reply.truncated === true } };
+      }
+    }
+    return { state: busy ? 'working' : 'queued', summary: companion.activity?.summary || '' };
+  } catch (err) {
+    if (err?.code === 'PERMISSION_DENIED') return { state: 'denied' };
+    if (err?.code === 'TARGET_UNAVAILABLE') return { state: 'unavailable' };
+    return { state: 'error' };
+  }
+}
+
 async function listCompanions() {
   if (companionLookupDenied) return { companions: [], error: 'PERMISSION_DENIED' };
   if (typeof cindy.targets?.list !== 'function') return { companions: [], error: 'UNSUPPORTED' };
@@ -153,7 +248,7 @@ const clip = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' 
 
 async function callWorker(method, params, callId, timeoutMs = 45000) {
   const action = params?.action;
-  const mutates = method === 'write_note' || method === 'delete_note' || method === 'resolve_confirmation' ||
+  const mutates = method === 'write_note' || method === 'save_note_source' || method === 'delete_note' || method === 'resolve_confirmation' ||
     method === 'capture_note' || method === 'import_markdown_file' ||
     (method === 'replace_in_note' && !params?.dryRun) ||
     (method === 'manage_tags' && params?.operation !== 'list') ||
@@ -661,6 +756,116 @@ cindy.onHostMessage(async function (msg) {
       return;
     }
 
+    if (tool === 'list_chat_companions') {
+      const listed = await listCompanions();
+      const current = await companionForSession(args.sessionId);
+      const canRead = typeof cindy.companions?.list === 'function';
+      const state = new Map();
+      if (canRead && !listed.error) {
+        try {
+          const { companions } = await cindy.companions.list();
+          for (const item of Array.isArray(companions) ? companions : []) state.set(item?.id, item);
+        } catch {
+          // The names are enough to send; replies just will not be readable.
+        }
+      }
+      const companions = listed.companions.map((item) => ({ ...item, status: state.get(item.id)?.status || '' }));
+      await sendSuccess(callId, '已找到 ' + companions.length + ' 位可对话的伙伴。', { companions, current, canRead, error: listed.error });
+      return;
+    }
+
+    if (tool === 'ask_companion') {
+      const id = args.companionId;
+      const question = typeof args.question === 'string' ? args.question.trim() : '';
+      const quote = typeof args.quote === 'string' ? args.quote.trim() : '';
+      if (typeof id !== 'string' || !id || id.length > 200) {
+        await sendToolError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
+        return;
+      }
+      if (typeof args.requestKey !== 'string' || args.requestKey.length < 8 || args.requestKey.length > 128) {
+        await sendToolError(callId, '缺少有效的请求编号，请重新发送。', 'INVALID_REQUEST_KEY');
+        return;
+      }
+      if (question.length > CHAT_QUESTION_MAX || quote.length > CHAT_QUOTE_MAX) {
+        await sendToolError(callId, '内容太长：问题不超过 ' + CHAT_QUESTION_MAX + ' 字，选中的文字不超过 ' + CHAT_QUOTE_MAX + ' 字。', 'CONTENT_TOO_LONG');
+        return;
+      }
+      if (!question && !quote && !args.notePath) {
+        await sendToolError(callId, '请输入问题或选中一段文字。', 'EMPTY_MESSAGE');
+        return;
+      }
+      if (typeof cindy.targets?.send !== 'function' || typeof cindy.targets?.resolve !== 'function') {
+        await sendToolError(callId, '当前 Cindy 版本不支持向伙伴发消息，请更新 Cindy。', 'UNSUPPORTED');
+        return;
+      }
+      let target;
+      try {
+        target = await cindy.targets.resolve({ target: { kind: 'bot', id } });
+      } catch (err) {
+        await sendToolError(callId, CHAT_ERRORS[err?.code] || CHAT_ERRORS.TARGET_UNAVAILABLE, err?.code || 'TARGET_UNAVAILABLE');
+        return;
+      }
+      const message = buildPartnerMessage({
+        question, quote,
+        notePath: args.notePath, noteTitle: args.noteTitle, vaultId: args.vault, vaultName: args.vaultName,
+      });
+      let withContext = false;
+      try {
+        withContext = (await cindy.tasks?.capabilities?.())?.messageContext === true;
+      } catch {
+        // Without the attached-material field, the material goes in the message itself.
+      }
+      // The exact text that reaches the partner; it is how the reply is found in the conversation later.
+      const sentText = message.context && !withContext ? message.text + '\n\n' + message.context : message.text;
+      try {
+        const receipt = await cindy.targets.send({
+          target: { kind: 'bot', id },
+          requestKey: args.requestKey,
+          text: sentText,
+          ...(withContext && message.context ? { context: message.context } : {}),
+        });
+        await sendSuccess(callId, '已发给「' + (target.label || '伙伴') + '」。', {
+          accepted: receipt?.accepted !== false,
+          taskId: receipt?.taskId,
+          delivery: receipt?.delivery,
+          sentAt: Date.now(),
+          sentText,
+          companion: { id, name: target.label || '' },
+        });
+      } catch (err) {
+        await sendToolError(callId, CHAT_ERRORS[err?.code] || '没能发送给伙伴，请稍后再试。', err?.code || 'SEND_FAILED');
+      }
+      return;
+    }
+
+    if (tool === 'companion_reply') {
+      if (typeof args.companionId !== 'string' || !args.companionId || typeof args.question !== 'string' || !Number.isFinite(args.sentAt)) {
+        await sendToolError(callId, '缺少伙伴或发送时间。', 'INVALID_PARAMS');
+        return;
+      }
+      const result = await partnerReplyState({ companionId: args.companionId, text: args.question, sentAt: args.sentAt });
+      await sendSuccess(callId, '伙伴状态：' + result.state, result);
+      return;
+    }
+
+    if (tool === 'open_companion') {
+      if (typeof args.companionId !== 'string' || !args.companionId) {
+        await sendToolError(callId, '请选择一位伙伴。', 'INVALID_COMPANION');
+        return;
+      }
+      if (typeof cindy.companions?.open !== 'function') {
+        await sendToolError(callId, '当前 Cindy 版本无法打开伙伴的对话，请在左侧伙伴列表里找到它。', 'UNSUPPORTED');
+        return;
+      }
+      try {
+        await cindy.companions.open({ companionId: args.companionId });
+        await sendSuccess(callId, '已打开伙伴的对话。', { opened: true });
+      } catch (err) {
+        await sendToolError(callId, CHAT_ERRORS[err?.code] || '没能打开这位伙伴的对话。', err?.code || 'OPEN_FAILED');
+      }
+      return;
+    }
+
     if (tool === 'complete_notes') {
       const res = await callWorker('complete_notes', { trigger: args.trigger || '@', query: args.query || '' }, callId, 2000);
       const items = res.ok && res.result && Array.isArray(res.result.items) ? res.result.items : [];
@@ -849,6 +1054,10 @@ cindy.onHostMessage(async function (msg) {
       'list_files',
       'list_tags',
       'read_note',
+      'open_note_editor',
+      'read_note_source',
+      'resolve_links',
+      'save_note_source',
       'replace_in_note',
       'manage_tags',
       'daily_note',
@@ -863,7 +1072,7 @@ cindy.onHostMessage(async function (msg) {
       const res = await callWorker(tool, params, callId);
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '执行 Obsidian 工具失败。');
-        const rejectedWrite = tool === 'daily_note' && args.action !== 'read' &&
+        const rejectedWrite = (tool === 'save_note_source' || (tool === 'daily_note' && args.action !== 'read')) &&
           res.data?.errorCode && code !== 'WRITE_OUTCOME_UNKNOWN';
         await sendToolError(callId, errText, code, Boolean(rejectedWrite));
         return;

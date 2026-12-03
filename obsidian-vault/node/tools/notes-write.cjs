@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const { prepareWrite, getWriteReceipt } = require('../write-receipts.cjs');
 const { companionFolderTarget, inboxFolderSetting, normalizeCompanion } = require('../lib/companion.cjs');
 const { formatMomentPattern } = require('../lib/daily.cjs');
+const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
 const { makeError } = require('../lib/errors.cjs');
 const {
   editNoteTags,
@@ -223,6 +224,57 @@ const handlers = {
           frontmatter: patchedFm.frontmatter,
           ...editDetails,
           ...companionNote,
+        };
+      });
+    });
+  },
+
+  // Saves text typed in the workbench editor over an existing note, byte for byte. The caller must pass
+  // the modification time it read, so an edit made elsewhere in the meantime is never overwritten.
+  async save_note_source(params = {}) {
+    const { vault } = resolveVault(params);
+    if (typeof params.content !== 'string') {
+      throw makeError('INVALID_CONTENT', '请提供要保存的笔记全文。');
+    }
+    if (Buffer.byteLength(params.content, 'utf8') > MAX_EDIT_NOTE_BYTES) {
+      throw makeError('NOTE_TOO_LARGE_TO_EDIT', '笔记超过 1 MB，请在 Obsidian 中编辑。');
+    }
+    const expectedMtimeMs = Number(params.expectedMtimeMs);
+    if (params.expectedMtimeMs === undefined || params.expectedMtimeMs === null || !Number.isFinite(expectedMtimeMs)) {
+      throw makeError('MISSING_EXPECTED_MTIME', '保存前需要先读取笔记，请重新打开后再编辑。');
+    }
+    const targetInfo = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md' });
+    assertVaultWritable(vault, targetInfo, params.settings);
+
+    return withWriteLock(vault, targetInfo.rel, async () => {
+      const { previous, commit } = await prepareWrite(vault, 'save_note_source', params.idempotencyKey, {
+        rel: targetInfo.rel, content: params.content,
+      });
+      if (previous) return previous;
+
+      const freshTarget = resolveSafeVaultTarget(vault.path, targetInfo.rel, { requiredExt: '.md' });
+      if (!freshTarget.exists) {
+        throw makeError('NOTE_NOT_FOUND', '要保存的笔记 "' + freshTarget.rel + '" 已不存在。');
+      }
+      const current = await readStrictUtf8File(freshTarget.abs);
+      // Checked before the receipt is claimed, so a conflict leaves the request number reusable.
+      if (Math.abs(current.stat.mtimeMs - expectedMtimeMs) > 1) {
+        throw makeError('WRITE_CONFLICT', '这篇笔记在你编辑期间被其他程序修改过，没有保存。');
+      }
+      return commit(async () => {
+        const bytesWritten = await atomicWriteUtf8File(vault.path, freshTarget, params.content, {
+          createOnly: false,
+          expectedMtimeMs,
+          preserveBom: current.hasBom,
+        });
+        invalidateVaultCache(vault.path);
+        const afterStat = await fsp.lstat(freshTarget.abs);
+        return {
+          action: 'edited',
+          vault: vaultRef(vault),
+          path: freshTarget.rel,
+          bytesWritten,
+          mtimeMs: afterStat.mtimeMs,
         };
       });
     });

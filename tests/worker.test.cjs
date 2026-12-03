@@ -639,7 +639,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.1.5');
+  assert.equal(manifest.version, '1.1.6');
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
   assert.ok(manifest.whenToUse.length > 0 && manifest.whenToUse.length <= 300);
 
@@ -1003,4 +1003,253 @@ test('the CLI adapter refuses values the CLI would rewrite', () => {
   assert.deepEqual(_internal.parseJsonList('No backlinks found.'), []);
   assert.equal(_internal.ALLOWED_COMMANDS.has('create'), false);
   assert.equal(_internal.ALLOWED_COMMANDS.has('eval'), false);
+});
+
+test('workbench editor reads the exact file text and saves it back without touching other bytes', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-editor-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(path.join(vault, 'Notes'), { recursive: true });
+  const original = '---\ntags: [a]\n---\n\n# Title\r\n\r\nBody with 中文 and a trailing space \n';
+  await fs.writeFile(path.join(vault, 'Notes', 'Edit.md'), '﻿' + original);
+  await fs.writeFile(path.join(vault, 'Notes', 'Other.md'), '[[Edit]]\n');
+  const request = vaultWorker(t, vault);
+
+  const read = await request('read_note_source', { path: 'Notes/Edit.md' });
+  assert.equal(read.source, original);
+  assert.equal(read.lineEnding, 'mixed');
+  assert.deepEqual([read.crlfLines, read.lfLines], [2, 5]);
+  assert.equal(read.hasBom, true);
+  assert.equal(await request('read_note_source', { path: 'Notes/Missing.md' }), 'NOTE_NOT_FOUND');
+
+  const opened = await request('open_note_editor', { path: 'Notes/Edit.md' });
+  assert.deepEqual(opened.source, read);
+  assert.equal(opened.note.path, 'Notes/Edit.md');
+  assert.deepEqual(opened.note.tags, ['a']);
+  assert.deepEqual(opened.note.backlinks.map((link) => link.path), ['Notes/Other.md']);
+  assert.deepEqual(await request('open_note_editor', { title: 'Edit' }), opened);
+  const other = await request('open_note_editor', { title: 'Other' });
+  assert.equal(other.note.outlinks[0].resolvedPath, 'Notes/Edit.md');
+  assert.equal(await request('open_note_editor', { path: 'Notes/Missing.md' }), 'NOTE_NOT_FOUND');
+
+  // Saving the same text leaves the file byte for byte as it was, BOM and mixed line endings included.
+  const same = await request('save_note_source', { path: 'Notes/Edit.md', content: read.source, expectedMtimeMs: read.mtimeMs });
+  assert.equal(same.action, 'edited');
+  assert.equal(await fs.readFile(path.join(vault, 'Notes', 'Edit.md'), 'utf8'), '﻿' + original);
+
+  const edited = original.replace('Body', 'Changed body');
+  const saved = await request('save_note_source', { path: 'Notes/Edit.md', content: edited, expectedMtimeMs: same.mtimeMs, idempotencyKey: 'edit-1' });
+  assert.equal(await fs.readFile(path.join(vault, 'Notes', 'Edit.md'), 'utf8'), '﻿' + edited);
+  // A retry of the same save returns the first result instead of writing again.
+  assert.deepEqual(await request('save_note_source', { path: 'Notes/Edit.md', content: edited, expectedMtimeMs: same.mtimeMs, idempotencyKey: 'edit-1' }), saved);
+  assert.equal(await request('save_note_source', { path: 'Notes/Edit.md', content: edited + 'x', expectedMtimeMs: saved.mtimeMs, idempotencyKey: 'edit-1' }), 'IDEMPOTENCY_KEY_REUSED');
+
+  // An edit made elsewhere after the read is never overwritten, and the failed request number stays reusable.
+  await fs.writeFile(path.join(vault, 'Notes', 'Edit.md'), 'changed elsewhere\n');
+  assert.equal(await request('save_note_source', { path: 'Notes/Edit.md', content: 'mine', expectedMtimeMs: saved.mtimeMs, idempotencyKey: 'edit-2' }), 'WRITE_CONFLICT');
+  assert.equal(await fs.readFile(path.join(vault, 'Notes', 'Edit.md'), 'utf8'), 'changed elsewhere\n');
+  const fresh = await request('read_note_source', { path: 'Notes/Edit.md' });
+  assert.equal((await request('save_note_source', { path: 'Notes/Edit.md', content: 'mine', expectedMtimeMs: fresh.mtimeMs, idempotencyKey: 'edit-2' })).action, 'edited');
+
+  // Guards: the modification time is required, notes must exist, and write rules still apply.
+  assert.equal(await request('save_note_source', { path: 'Notes/Edit.md', content: 'x' }), 'MISSING_EXPECTED_MTIME');
+  assert.equal(await request('save_note_source', { path: 'Notes/Nope.md', content: 'x', expectedMtimeMs: 1 }), 'NOTE_NOT_FOUND');
+  assert.equal(await request('save_note_source', { path: 'Notes/Edit.md', content: 5, expectedMtimeMs: 1 }), 'INVALID_CONTENT');
+  assert.equal(await request('save_note_source', { path: '../Escape.md', content: 'x', expectedMtimeMs: 1 }), 'PATH_OUTSIDE_VAULT');
+  const real = await fs.realpath(vault);
+  const locked = { custom_vaults: [vault], vault_write_policies: { [real]: { readOnly: true, writeFolders: null } } };
+  assert.equal(await request('save_note_source', { path: 'Notes/Other.md', content: 'y', expectedMtimeMs: 1, settings: locked }), 'VAULT_READ_ONLY');
+  assert.equal(await fs.readFile(path.join(vault, 'Notes', 'Other.md'), 'utf8'), '[[Edit]]\n');
+
+  await fs.writeFile(path.join(vault, 'Big.md'), 'a'.repeat(1024 * 1024 + 1));
+  const big = await request('open_note_editor', { path: 'Big.md' });
+  assert.equal(big.source, null);
+  assert.equal(big.preview, (await request('read_note', { path: 'Big.md', maxChars: 25000 })).content);
+  assert.equal(await request('read_note_source', { path: 'Big.md' }), 'FILE_TOO_LARGE');
+  assert.equal(await request('save_note_source', { path: 'Big.md', content: 'a'.repeat(1024 * 1024 + 1), expectedMtimeMs: 1 }), 'NOTE_TOO_LARGE_TO_EDIT');
+
+  // The workbench "+" creates an empty note; it can then be opened and edited.
+  const created = await request('write_note', { path: 'Notes/未命名.md', mode: 'create', content: '' });
+  assert.equal(created.path, 'Notes/未命名.md');
+  assert.equal(await fs.readFile(path.join(vault, 'Notes', '未命名.md'), 'utf8'), '');
+  assert.equal(await request('write_note', { path: 'Notes/未命名.md', mode: 'create', content: '' }), 'NOTE_ALREADY_EXISTS');
+  const empty = await request('read_note_source', { path: 'Notes/未命名.md' });
+  assert.equal(empty.source, '');
+  assert.equal((await request('save_note_source', { path: 'Notes/未命名.md', content: '# Hi\n', expectedMtimeMs: empty.mtimeMs })).action, 'edited');
+});
+
+test('asking a partner about selected text sends the passage as material and finds the reply', async () => {
+  const vm = require('node:vm');
+  let listener;
+  const sent = [];
+  const calls = [];
+  const state = {
+    context: true,
+    denied: false,
+    companions: [{ id: 'bot-1', status: 'idle', home: { online: true }, activity: { phase: 'idle' } }],
+    messages: [],
+    reply: null,
+  };
+  const denied = () => Object.assign(new Error('no'), { code: 'PERMISSION_DENIED' });
+  vm.runInNewContext(await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8'), {
+    cindy: {
+      onHostMessage: (handler) => { listener = handler; },
+      send: async (message) => sent.push(message),
+      node: { request: async () => ({ ok: true, result: { companions: [{ id: 'bot-1', folder: null }], root: null, inboxFolder: 'Inbox' } }) },
+      tasks: { capabilities: async () => ({ messageContext: state.context }) },
+      targets: {
+        list: async () => ({ targets: [{ id: 'bot-1', label: '小助手' }, { id: 'bot-2', label: '研究员' }] }),
+        resolve: async ({ target, session }) => {
+          if (session) return session === 'chat-1' ? { kind: 'bot', id: 'bot-2', label: '研究员' } : null;
+          if (target.id === 'gone') throw Object.assign(new Error('x'), { code: 'TARGET_UNAVAILABLE' });
+          return { kind: 'bot', id: target.id, label: target.id === 'bot-2' ? '研究员' : '小助手' };
+        },
+        send: async (request) => {
+          calls.push(request);
+          if (state.sendError) throw Object.assign(new Error('x'), { code: state.sendError });
+          return { taskId: 'task-1', accepted: true, delivery: 'queue' };
+        },
+      },
+      companions: {
+        list: async () => { if (state.denied) throw denied(); return { companions: state.companions }; },
+        history: async () => ({ history: { messages: state.messages, more: false } }),
+        reply: async () => ({ reply: state.reply }),
+        open: async ({ companionId }) => calls.push({ open: companionId }),
+      },
+    },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+  });
+  const call = async (tool, args) => {
+    await listener({ type: 'tool-call', tool, args, callId: 'c' + sent.length });
+    // The plugin runs in its own realm; compare plain data.
+    return JSON.parse(JSON.stringify(sent.at(-1).result));
+  };
+
+  // The picker lists sendable partners, with their status, and the partner that owns this conversation.
+  const listed = (await call('list_chat_companions', { sessionId: 'chat-1' })).structuredContent;
+  assert.deepEqual(listed.companions.map((item) => [item.id, item.name, item.status]), [['bot-1', '小助手', 'idle'], ['bot-2', '研究员', '']]);
+  assert.deepEqual(listed.current, { id: 'bot-2', name: '研究员' });
+  assert.equal(listed.canRead, true);
+
+  // The question is the visible text; the note and passage travel as attached material.
+  const ask = { companionId: 'bot-1', requestKey: 'key-0000001', question: '这句话什么意思？', quote: '第一行\n第二行', notePath: 'Inbox/想法.md', noteTitle: '想法', vault: 'v1', vaultName: '我的库' };
+  const sentOk = (await call('ask_companion', ask)).structuredContent;
+  assert.equal(calls[0].text, '这句话什么意思？');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].target)), { kind: 'bot', id: 'bot-1' });
+  assert.equal(calls[0].requestKey, 'key-0000001');
+  assert.match(calls[0].context, /知识库：我的库（ID：v1）\n笔记：Inbox\/想法\.md（标题：想法）\n选中的内容：\n> 第一行\n> 第二行/);
+  assert.equal(sentOk.companion.name, '小助手');
+  assert.equal(sentOk.sentText, '这句话什么意思？');
+  // Without a question the partner is asked to read the passage; the note itself can be asked about too.
+  await call('ask_companion', { ...ask, question: '', requestKey: 'key-0000002' });
+  assert.match(calls[1].text, /请解读我选中的这段内容/);
+  await call('ask_companion', { companionId: 'bot-1', requestKey: 'key-0000003', notePath: 'A.md' });
+  assert.match(calls[2].text, /概括要点/);
+  assert.match(calls[2].context, /没有选中具体段落/);
+  // Older hosts without the attached-material field get everything in the message itself.
+  state.context = false;
+  const merged = (await call('ask_companion', { ...ask, requestKey: 'key-0000004' })).structuredContent;
+  assert.equal(calls[3].context, undefined);
+  assert.match(calls[3].text, /^这句话什么意思？\n\n用户正在 Obsidian 知识库里阅读/);
+  assert.equal(merged.sentText, calls[3].text);
+  state.context = true;
+  // A follow-up carries only the question.
+  await call('ask_companion', { companionId: 'bot-1', requestKey: 'key-followup', question: '再详细一点' });
+  assert.equal(calls[4].text, '再详细一点');
+  assert.equal(calls[4].context, undefined);
+  calls.length = 4;
+
+  // Bad input and refusals are reported without sending anything twice.
+  const before = calls.length;
+  assert.equal((await call('ask_companion', { ...ask, companionId: '' })).structuredContent.errorCode, 'INVALID_COMPANION');
+  assert.equal((await call('ask_companion', { ...ask, requestKey: 'x' })).structuredContent.errorCode, 'INVALID_REQUEST_KEY');
+  assert.equal((await call('ask_companion', { companionId: 'bot-1', requestKey: 'key-0000005' })).structuredContent.errorCode, 'EMPTY_MESSAGE');
+  assert.equal((await call('ask_companion', { ...ask, quote: 'x'.repeat(12001) })).structuredContent.errorCode, 'CONTENT_TOO_LONG');
+  assert.equal((await call('ask_companion', { ...ask, companionId: 'gone' })).structuredContent.errorCode, 'TARGET_UNAVAILABLE');
+  assert.equal(calls.length, before);
+  for (const code of ['PERMISSION_DENIED', 'DELIVERY_UNCERTAIN', 'DELIVERY_REJECTED', 'TASK_BUSY']) {
+    state.sendError = code;
+    const failed = (await call('ask_companion', { ...ask, requestKey: 'key-1' + code })).structuredContent;
+    assert.equal(failed.errorCode, code);
+    assert.match(failed.message, /[一-龥]/);
+  }
+  state.sendError = 'DELIVERY_UNCERTAIN';
+  assert.match((await call('ask_companion', { ...ask, requestKey: 'key-uncertain' })).structuredContent.message, /不要重复发送/);
+  state.sendError = null;
+
+  // Replies are matched to the message that was sent, not to whatever the partner said last.
+  const sentAt = Date.now();
+  const text = '这句话什么意思？';
+  const reply = async () => (await call('companion_reply', { companionId: 'bot-1', question: text, sentAt })).structuredContent;
+  state.messages = [{ role: 'assistant', text: '更早的回复', createdAt: sentAt - 5000 }];
+  assert.equal((await reply()).state, 'queued');
+  state.companions[0] = { id: 'bot-1', status: 'running', home: { online: true }, activity: { phase: 'running', summary: '正在思考' } };
+  assert.deepEqual(await reply(), { state: 'working', summary: '正在思考' });
+  state.messages = [...state.messages, { role: 'user', text: '[插件] ' + text, createdAt: sentAt + 1000 }];
+  assert.equal((await reply()).state, 'working');
+  state.messages = [...state.messages, { role: 'assistant', text: '第一段。', createdAt: sentAt + 9000 }, { role: 'assistant', text: '第二段。', createdAt: sentAt + 9500, truncated: true }];
+  assert.equal((await reply()).state, 'working');
+  state.companions[0] = { id: 'bot-1', status: 'done', home: { online: true }, activity: { phase: 'completed' } };
+  assert.deepEqual(await reply(), { state: 'replied', reply: { text: '第一段。\n\n第二段。', truncated: true } });
+  // A later question from the user ends the answer.
+  state.messages = [...state.messages, { role: 'user', text: '另一个问题', createdAt: sentAt + 20000 }, { role: 'assistant', text: '别的回答', createdAt: sentAt + 21000 }];
+  assert.equal((await reply()).reply.text, '第一段。\n\n第二段。');
+  // Not yet visible in the history: after a while an idle partner's latest reply is used, marked as approximate.
+  state.messages = [];
+  state.reply = { text: '最新回复', createdAt: sentAt + 3000, truncated: false };
+  assert.equal((await reply()).state, 'queued');
+  const longAgo = Date.now() - 60000;
+  state.reply = { text: '最新回复', createdAt: longAgo + 3000 };
+  const approx = (await call('companion_reply', { companionId: 'bot-1', question: text, sentAt: longAgo })).structuredContent;
+  assert.deepEqual([approx.state, approx.approximate, approx.reply.text], ['replied', true, '最新回复']);
+  // The partner may be waiting for the user, offline, gone or the permission refused.
+  state.companions[0] = { id: 'bot-1', status: 'awaiting', home: { online: true }, activity: { phase: 'needs-interaction', summary: '需要确认' } };
+  assert.deepEqual(await reply(), { state: 'needs-you', summary: '需要确认' });
+  state.companions[0] = { id: 'bot-1', status: 'offline', home: { online: false } };
+  assert.equal((await reply()).state, 'offline');
+  state.companions = [];
+  assert.equal((await reply()).state, 'unavailable');
+  state.denied = true;
+  assert.equal((await reply()).state, 'denied');
+  assert.equal((await call('companion_reply', { companionId: 'bot-1' })).structuredContent.errorCode, 'INVALID_PARAMS');
+
+  assert.equal((await call('open_companion', { companionId: 'bot-1' })).structuredContent.opened, true);
+  assert.deepEqual(calls.at(-1), { open: 'bot-1' });
+  assert.equal((await call('open_companion', {})).structuredContent.errorCode, 'INVALID_COMPANION');
+});
+
+test('open notes are checked cheaply, and wiki links resolve to the notes they name', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-live-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(path.join(vault, 'Notes'), { recursive: true });
+  await fs.mkdir(path.join(vault, 'Other'), { recursive: true });
+  await fs.writeFile(path.join(vault, 'Notes', 'A.md'), 'a\n');
+  await fs.writeFile(path.join(vault, 'Notes', 'Twin.md'), 'near\n');
+  await fs.writeFile(path.join(vault, 'Other', 'Twin.md'), 'far\n');
+  await fs.writeFile(path.join(vault, 'Other', 'Solo.md'), 'solo\n');
+  const request = vaultWorker(t, vault);
+
+  const first = await request('read_note_source', { path: 'Notes/A.md' });
+  // Same time and size: no text comes back. Anything else sends the text again.
+  const same = await request('read_note_source', { path: 'Notes/A.md', knownMtimeMs: first.mtimeMs, knownSize: first.size });
+  assert.deepEqual([same.unchanged, same.source, same.mtimeMs], [true, undefined, first.mtimeMs]);
+  assert.equal((await request('read_note_source', { path: 'Notes/A.md', knownMtimeMs: first.mtimeMs })).unchanged, true);
+  assert.equal((await request('read_note_source', { path: 'Notes/A.md', knownMtimeMs: first.mtimeMs - 5000 })).source, 'a\n');
+  assert.equal((await request('read_note_source', { path: 'Notes/A.md', knownMtimeMs: first.mtimeMs, knownSize: first.size + 1 })).source, 'a\n');
+  await fs.writeFile(path.join(vault, 'Notes', 'A.md'), 'changed outside\n');
+  const later = new Date(first.mtimeMs + 5000);
+  await fs.utimes(path.join(vault, 'Notes', 'A.md'), later, later);
+  const changed = await request('read_note_source', { path: 'Notes/A.md', knownMtimeMs: first.mtimeMs, knownSize: first.size });
+  assert.deepEqual([changed.unchanged, changed.source], [undefined, 'changed outside\n']);
+  assert.equal(await request('read_note_source', { path: 'Notes/Gone.md', knownMtimeMs: 1 }), 'NOTE_NOT_FOUND');
+
+  const resolved = await request('resolve_links', { from: 'Notes/A.md', targets: ['Solo', 'Twin', 'Nowhere', 'Other/Twin'] });
+  const byTarget = Object.fromEntries(resolved.links.map((link) => [link.target, link]));
+  assert.equal(byTarget.Solo.path, 'Other/Solo.md');
+  assert.equal(byTarget.Twin.path, 'Notes/Twin.md');
+  assert.equal(byTarget.Nowhere.path, null);
+  assert.equal(byTarget['Other/Twin'].path, 'Other/Twin.md');
+  assert.equal((await request('resolve_links', { targets: ['x', 5, null] })).links.length, 1);
+  assert.deepEqual((await request('resolve_links', { targets: 'nope' })).links, []);
 });

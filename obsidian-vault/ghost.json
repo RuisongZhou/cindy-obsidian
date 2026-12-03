@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.1.5",
-  "releaseNotes": "相较 1.1.4：（1）插件介绍新增反馈入口，可到 GitHub（https://github.com/RuisongZhou/cindy-obsidian）提交问题和建议；介绍里的最低版本更正为 Cindy 0.1.146，插件清单要求不变。（2）内部代码按模块重新整理，收件箱和伙伴专属文件夹规则改为只在一处实现；工具、权限和设置不变。读取不到伙伴文件夹规则时，本次操作会报错且不写入笔记。",
+  "version": "1.1.6",
+  "releaseNotes": "相较 1.1.5：（1）侧栏浏览改为可展开的文件夹目录树，点开笔记后整个面板切换成阅读视图，返回时展开状态不变；搜索边输入边出结果，目录支持键盘方向键；目录里的「+」在当前文件夹新建笔记；目录、「最近修改」和笔记数会随知识库的变化自动更新。（2）打开笔记时一次读取正文、标签和双链，减少等待。点开的笔记直接是实时预览编辑器，像 Obsidian 一样：Markdown 当场渲染，点到哪一行就显示那一行的源码，停手后自动保存（中文输入法的拼音确认之前不会保存，也不会被外部更新打断），保存前会检查文件有没有被其他程序改过。笔记在别处（比如伙伴）被修改时，这里几秒内自动更新并高亮改动；改的不是同一处就合并进你正在写的内容，改的是同一处才让你选保留哪一份。支持双链（可点击、输入时补全、区分有效与找不到）、任务勾选、表格、提示块、标签和属性；图片不会加载，显示为文字说明。（3）选中笔记里的一段文字，点「问伙伴」，把选中的文字和笔记位置发给你选的伙伴，在面板里看它的回复并继续追问。（4）写入规则等设置收进设置面板；侧栏不再单独提供「保存」页，AI 回复一键保存不变。新增「查看伙伴」权限，更新时需要你确认；另有几个仅供工作台使用的接口，模型不能调用，写入规则不变。页面内置 markdown-it 和 CodeMirror（均为 MIT 许可），见 THIRD_PARTY_NOTICES.md。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
@@ -28,7 +28,8 @@
   "sessionContext": true,
   "agent": {
     "tasks": true,
-    "targets": true
+    "targets": true,
+    "companions": true
   },
   "fileOpener": {
     "extensions": [
@@ -729,6 +730,233 @@
       }
     },
     {
+      "name": "open_note_editor",
+      "description": "仅供工作台调用：一次读取编辑器所需的笔记原文、修改时间、标签和双链。超过 1 MB 时返回只读预览。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "笔记的库内相对路径（.md）。优先于 title。"
+          },
+          "title": {
+            "type": "string",
+            "description": "笔记标题、别名或双链名。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          }
+        }
+      }
+    },
+    {
+      "name": "read_note_source",
+      "description": "仅供工作台调用：读取一篇笔记的完整原文（含 Frontmatter）和修改时间，用于在工作台里编辑；超过 1 MB 的笔记会拒绝。传入上次读到的 knownMtimeMs（和 knownSize）时，文件没变就只返回 unchanged，不重复发送正文。模型读取笔记请用 read_note。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "笔记的库内相对路径（.md）。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          },
+          "knownMtimeMs": {
+            "type": "number",
+            "description": "可选：已知的修改时间（毫秒）。文件仍是这个修改时间时返回 unchanged。"
+          },
+          "knownSize": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "可选：已知的文件大小（字节），与 knownMtimeMs 一起使用。"
+          }
+        }
+      }
+    },
+    {
+      "name": "resolve_links",
+      "description": "仅供工作台调用：判断笔记里写的 [[双链]] 指向知识库里的哪篇笔记，用来在编辑器里区分有效和找不到的链接。模型请用 read_note 或 graph_links。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "targets"
+        ],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "maxItems": 40,
+            "items": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "description": "双链里写的名称（不含 #章节 和 |别名）。"
+          },
+          "from": {
+            "type": "string",
+            "description": "可选：链接所在笔记的库内相对路径，用来优先匹配同目录的笔记。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          }
+        }
+      }
+    },
+    {
+      "name": "save_note_source",
+      "description": "仅供工作台调用：把用户在工作台编辑器里改好的全文保存回已有笔记，原样写入。必须带上读取时的修改时间，笔记在此期间被改动则拒绝保存。模型修改笔记请用 write_note 或 replace_in_note。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "content",
+          "expectedMtimeMs"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "笔记的库内相对路径（.md），笔记必须已存在。"
+          },
+          "content": {
+            "type": "string",
+            "description": "笔记全文，包含 Frontmatter。"
+          },
+          "expectedMtimeMs": {
+            "type": "number",
+            "description": "读取笔记时得到的修改时间（毫秒）。"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "可选：防重试重复写入的请求编号。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          }
+        }
+      }
+    },
+    {
+      "name": "list_chat_companions",
+      "description": "仅供工作台调用：列出可以对话的伙伴，以及当前对话所属的伙伴（如果有）和是否能读取伙伴的回复，用于在工作台里就选中的笔记内容向伙伴提问。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "description": "可选：当前对话的会话 ID，用于找出当前对话所属的伙伴。"
+          }
+        }
+      }
+    },
+    {
+      "name": "ask_companion",
+      "description": "仅供工作台调用：用户在笔记里选中一段文字并点击提问后，把问题连同笔记路径和选中的内容发给所选伙伴。伙伴会在自己的对话里收到这条消息。模型不要调用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "companionId",
+          "requestKey"
+        ],
+        "properties": {
+          "companionId": {
+            "type": "string",
+            "description": "要对话的伙伴 ID。"
+          },
+          "requestKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128,
+            "description": "这条消息的请求编号，重试同一条消息时沿用。"
+          },
+          "question": {
+            "type": "string",
+            "maxLength": 4000,
+            "description": "用户的问题；留空则请伙伴解读选中的内容。"
+          },
+          "quote": {
+            "type": "string",
+            "maxLength": 12000,
+            "description": "用户在笔记里选中的文字。"
+          },
+          "notePath": {
+            "type": "string",
+            "description": "笔记的库内相对路径。"
+          },
+          "noteTitle": {
+            "type": "string",
+            "description": "笔记标题。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "笔记所在知识库的 ID。"
+          },
+          "vaultName": {
+            "type": "string",
+            "description": "笔记所在知识库的名称。"
+          }
+        }
+      }
+    },
+    {
+      "name": "companion_reply",
+      "description": "仅供工作台调用：查看之前发给伙伴的那条消息是否已有回复，只读。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "companionId",
+          "question",
+          "sentAt"
+        ],
+        "properties": {
+          "companionId": {
+            "type": "string",
+            "description": "伙伴 ID。"
+          },
+          "question": {
+            "type": "string",
+            "maxLength": 40000,
+            "description": "之前发送的消息正文，用来在伙伴的对话里找到对应的回复。"
+          },
+          "sentAt": {
+            "type": "number",
+            "description": "发送时间（毫秒）。"
+          }
+        }
+      }
+    },
+    {
+      "name": "open_companion",
+      "description": "仅供工作台调用：在 Cindy 主窗口打开所选伙伴的对话。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "companionId"
+        ],
+        "properties": {
+          "companionId": {
+            "type": "string",
+            "description": "要打开的伙伴 ID。"
+          }
+        }
+      }
+    },
+    {
       "name": "write_receipt",
       "description": "仅供工作台调用：按知识库 ID、原写入工具与请求编号，只读核对一次笔记或日记写入是否已落盘。",
       "parameters": {
@@ -990,6 +1218,46 @@
           ]
         },
         "add_vault_path": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "open_note_editor": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "read_note_source": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "resolve_links": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "save_note_source": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "list_chat_companions": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "ask_companion": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "companion_reply": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "open_companion": {
           "visibility": [
             "app"
           ]

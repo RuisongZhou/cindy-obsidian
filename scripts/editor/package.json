@@ -1,0 +1,27 @@
+{
+  "name": "obsidian-vault-editor-bundle",
+  "private": true,
+  "type": "module",
+  "description": "Builds the note editor (CodeMirror 6 with live preview) that is inlined into obsidian-vault/ui/page.html.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@atomic-editor/editor": "0.6.2",
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/merge": "6.13.0",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/common": "1.5.7",
+    "@lezer/highlight": "1.2.5",
+    "@lezer/markdown": "1.8.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  }
+}

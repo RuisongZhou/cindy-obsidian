@@ -70,6 +70,30 @@
         }
       }
     },
+    "open_note_editor": {
+      "description": "仅供工作台调用：一次读取编辑器所需的笔记原文、修改时间、标签和双链。超过 1 MB 时返回只读预览。"
+    },
+    "read_note_source": {
+      "description": "仅供工作台调用：读取一篇笔记的完整原文（含 Frontmatter）和修改时间，用于在工作台里编辑；超过 1 MB 的笔记会拒绝。模型读取笔记请用 read_note。"
+    },
+    "resolve_links": {
+      "description": "仅供工作台调用：判断笔记里写的 [[双链]] 指向知识库里的哪篇笔记，用来在编辑器里区分有效和找不到的链接。模型请用 read_note 或 graph_links。"
+    },
+    "save_note_source": {
+      "description": "仅供工作台调用：把用户在工作台编辑器里改好的全文保存回已有笔记，原样写入。必须带上读取时的修改时间，笔记在此期间被改动则拒绝保存。模型修改笔记请用 write_note 或 replace_in_note。"
+    },
+    "list_chat_companions": {
+      "description": "仅供工作台调用：列出可以对话的伙伴，以及当前对话所属的伙伴（如果有）和是否能读取伙伴的回复，用于在工作台里就选中的笔记内容向伙伴提问。"
+    },
+    "ask_companion": {
+      "description": "仅供工作台调用：用户在笔记里选中一段文字并点击提问后，把问题连同笔记路径和选中的内容发给所选伙伴。伙伴会在自己的对话里收到这条消息。模型不要调用。"
+    },
+    "companion_reply": {
+      "description": "仅供工作台调用：查看之前发给伙伴的那条消息是否已有回复，只读。"
+    },
+    "open_companion": {
+      "description": "仅供工作台调用：在 Cindy 主窗口打开所选伙伴的对话。"
+    },
     "write_receipt": {
       "description": "仅供工作台调用：按知识库 ID、原写入工具与请求编号，只读核对一次笔记或日记写入是否已落盘。"
     },
