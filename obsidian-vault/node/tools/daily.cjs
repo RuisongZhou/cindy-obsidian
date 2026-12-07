@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const { prepareWrite } = require('../write-receipts.cjs');
+const { recordChange } = require('../change-log.cjs');
 const { formatMomentPattern, parseStrictCalendarDate, readDailyNoteConfig } = require('../lib/daily.cjs');
 const { makeError } = require('../lib/errors.cjs');
 const { parseFrontmatter } = require('../lib/frontmatter.cjs');
@@ -141,6 +142,10 @@ const handlers = {
           preserveBom: origBom,
         });
         invalidateVaultCache(vault.path);
+        await recordChange(vault, params._actor, {
+          relPath: freshTarget.rel, absPath: freshTarget.abs, action: 'daily_note', after: finalRaw,
+          before: freshTarget.exists ? baseRaw : null, prevMtimeMs: origMtimeMs,
+        });
         return { committed: true, action: freshTarget.exists ? action : 'created_and_' + action, path: freshTarget.rel, templateWarning };
       });
     });

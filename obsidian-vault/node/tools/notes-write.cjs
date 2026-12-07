@@ -3,6 +3,7 @@
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
 const { prepareWrite, getWriteReceipt } = require('../write-receipts.cjs');
+const { recordChange } = require('../change-log.cjs');
 const { companionFolderTarget, inboxFolderSetting, normalizeCompanion } = require('../lib/companion.cjs');
 const { formatMomentPattern } = require('../lib/daily.cjs');
 const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
@@ -215,6 +216,10 @@ const handlers = {
         });
         invalidateVaultCache(vault.path);
         const afterStat = await fsp.lstat(freshTarget.abs);
+        await recordChange(vault, params._actor, {
+          relPath: freshTarget.rel, absPath: freshTarget.abs, action: mode, after: finalRaw,
+          before: freshTarget.exists ? origRaw : null, prevMtimeMs: origMtimeMs,
+        });
         return {
           action: freshTarget.exists ? mode : 'created',
           vault: vaultRef(vault),
@@ -359,6 +364,10 @@ const handlers = {
         });
         invalidateVaultCache(vault.path);
         const afterStat = await fsp.lstat(freshTarget.abs);
+        await recordChange(vault, params._actor, {
+          relPath: freshTarget.rel, absPath: freshTarget.abs, action: 'replace_in_note', after: finalRaw,
+          before: readRes.text, prevMtimeMs: origMtimeMs,
+        });
         return {
           action: 'replace_in_note',
           vault: vaultRef(vault),
@@ -409,6 +418,10 @@ const handlers = {
       });
       invalidateVaultCache(vault.path);
       const afterStat = await fsp.lstat(freshTarget.abs);
+      await recordChange(vault, params._actor, {
+        relPath: freshTarget.rel, absPath: freshTarget.abs, action: 'manage_tags', after: finalRaw,
+        before: readRes.text, prevMtimeMs: readRes.stat.mtimeMs,
+      });
       return {
         action: params.operation,
         vault: vaultRef(vault),

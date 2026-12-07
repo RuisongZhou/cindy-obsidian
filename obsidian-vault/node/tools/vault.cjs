@@ -111,7 +111,7 @@ const handlers = {
         localDate: nowLocal,
         truncatedScan: idx.truncatedScan,
         warnings: idx.warnings,
-        recentNotes: idx.notes.slice(0, 12).map((n) => ({
+        recentNotes: idx.notes.slice(0, 50).map((n) => ({
           path: n.path,
           title: n.title,
           folder: n.folder,

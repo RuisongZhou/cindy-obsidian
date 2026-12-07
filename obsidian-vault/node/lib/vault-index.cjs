@@ -10,12 +10,14 @@ const { readStrictUtf8File } = require('./vault-files.cjs');
 let cachedIndexes = new Map(); // vaultRealPath -> index
 let inflightScans = new Map(); // vaultRealPath -> Promise<index>
 
-async function scanVaultIndex(vaultRealPath, force = false) {
-  const now = Date.now();
+function getCachedVaultIndex(vaultRealPath) {
   const cached = cachedIndexes.get(vaultRealPath);
-  if (!force && cached && now - cached.builtAt < 4000) {
-    return cached;
-  }
+  return cached && Date.now() - cached.builtAt < 4000 ? cached : null;
+}
+
+async function scanVaultIndex(vaultRealPath, force = false) {
+  const cached = !force && getCachedVaultIndex(vaultRealPath);
+  if (cached) return cached;
   if (!force && inflightScans.has(vaultRealPath)) {
     return inflightScans.get(vaultRealPath);
   }
@@ -213,4 +215,4 @@ function invalidateVaultCache(vaultRealPath) {
   else cachedIndexes.clear();
 }
 
-module.exports = { scanVaultIndex, invalidateVaultCache };
+module.exports = { scanVaultIndex, getCachedVaultIndex, invalidateVaultCache };

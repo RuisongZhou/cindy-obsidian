@@ -7,8 +7,8 @@ const notesRead = require('./tools/notes-read.cjs');
 const notesWrite = require('./tools/notes-write.cjs');
 const dailyTools = require('./tools/daily.cjs');
 const canvasTools = require('./tools/canvas.cjs');
-const importTools = require('./tools/import.cjs');
 const confirmTools = require('./tools/confirm.cjs');
+const changeTools = require('./tools/changes.cjs');
 
 const MAX_RPC_LINE_BYTES = 4 * 1024 * 1024;
 
@@ -20,8 +20,8 @@ const handlers = Object.assign(
   notesWrite,
   dailyTools,
   canvasTools,
-  importTools,
   confirmTools,
+  changeTools,
 );
 
 function reply(message) {

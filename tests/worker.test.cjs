@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { mkdtempSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
@@ -44,6 +44,41 @@ function vaultWorker(t, vault, { home, preload } = {}) {
   request.stop = stop;
   return request;
 }
+
+test('note images resolve inside the vault and support bounded reads', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-images-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(path.join(vault, 'Notes'), { recursive: true });
+  await fs.mkdir(path.join(vault, 'Media'));
+  await fs.mkdir(path.join(vault, 'Other'));
+  await fs.writeFile(path.join(vault, 'Notes', 'Doc.md'), '# Note');
+  const attachment = path.join(vault, 'Media', '图 片.PNG');
+  const bytes = Buffer.alloc(900000, 42);
+  await fs.writeFile(attachment, bytes);
+  await fs.writeFile(path.join(vault, 'Media', 'same.png'), 'one');
+  await fs.writeFile(path.join(vault, 'Other', 'same.png'), 'two');
+  await fs.writeFile(path.join(fixture, 'outside.png'), 'outside');
+  await fs.symlink(path.join(fixture, 'outside.png'), path.join(vault, 'alias.png'));
+
+  const request = vaultWorker(t, vault);
+  const readImage = (reference, options) => request('read_note_image', { path: 'Notes/Doc.md', reference, ...options });
+  const first = await readImage('../Media/图 片.PNG');
+  assert.equal(first.mime, 'image/png');
+  assert.ok(first.nextOffset > 0 && first.nextOffset < bytes.length);
+  const next = await readImage('../Media/图 片.PNG', { offset: first.nextOffset, revision: first.revision });
+  assert.equal(next.nextOffset, null);
+  assert.ok(Buffer.from(first.data + next.data, 'base64').equals(bytes));
+  assert.deepEqual(await readImage('../Media/图 片.PNG', { knownRevision: first.revision }), { unchanged: true });
+  assert.equal((await readImage('图 片.PNG', { wiki: true })).revision, first.revision);
+  assert.equal(await readImage('same.png', { wiki: true }), 'AMBIGUOUS_IMAGE_PATH');
+  await fs.writeFile(path.join(vault, 'Media', 'added.png'), 'new image');
+  assert.equal((await readImage('added.png', { wiki: true, refresh: true })).mime, 'image/png');
+  assert.equal(await readImage('../../outside.png'), 'PATH_OUTSIDE_VAULT');
+  assert.equal(await readImage('/alias.png'), 'SYMLINK_FORBIDDEN');
+  assert.equal(await readImage('https://example.invalid/image.png'), 'INVALID_IMAGE_PATH');
+  assert.equal(await readImage('../Media/图 片.PNG', { offset: first.nextOffset, revision: 'outdated' }), 'IMAGE_CHANGED');
+});
 
 test('vault computer and write receipts survive a new execution process', async (t) => {
   const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-reconnect-'));
@@ -639,7 +674,9 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.1.7');
+  assert.equal(manifest.version, '1.1.12');
+  assert.equal(manifest.fileOpener, undefined);
+  assert.ok(manifest.mcpApps.host.settings.every((setting) => setting.id !== 'md_open_prompt'));
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
   assert.ok(manifest.whenToUse.length > 0 && manifest.whenToUse.length <= 300);
 
@@ -666,6 +703,32 @@ test('manifest tools, visibility declarations, and all locale files stay strictl
       }
     }
   }
+});
+
+test('the sidebar has a single Obsidian entry and both pages come from one source', async () => {
+  const root = path.join(__dirname, '../obsidian-vault');
+  const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
+  const host = manifest.mcpApps.host;
+
+  // Opening the vault yourself is a local matter: the native page is the only entry the reader starts.
+  // The MCP page stays for what happens inside a task (the workbench Cindy opens in the chat, the input box
+  // entry and one-click save).
+  assert.ok(manifest.mainView);
+  assert.equal(manifest.mainView.title, manifest.name);
+  assert.equal(host.contributions.filter((item) => item.position === 'sidebar.navigation').length, 0);
+  assert.equal(host.views.filter((view) => view.scope === 'global').length, 0);
+  assert.equal(host.commands, undefined);
+  assert.ok(host.views.length > 0 && host.views.every((view) => view.scope === 'task'));
+  assert.ok(manifest.mcpApps.ui.tools.open_workbench.resourceUri);
+
+  // Every locale renames the entry exactly like the plugin.
+  for (const relFile of Object.values(manifest.locales)) {
+    const data = JSON.parse(await fs.readFile(path.join(root, relFile), 'utf8'));
+    assert.equal(data.mainView.title, data.name, relFile);
+  }
+
+  // The native page is generated from page.html, so the two cannot drift apart.
+  execFileSync(process.execPath, [path.join(__dirname, '../scripts/build-local-workbench.mjs'), '--check']);
 });
 
 test('partner folders take default destinations only, and reply capture never duplicates', async (t) => {
@@ -724,26 +787,9 @@ test('partner folders take default destinations only, and reply capture never du
     [['bot-1', 'Agents/a-b-c', false], ['bot-2', 'Agents/bot-2', false], ['bot-3', 'Mine', true]]);
   const rootOff = await request('resolve_companion_folders', { companions: [{ id: 'bot-1', name: 'x' }], settings: { companion_folder_root: '' } });
   assert.deepEqual([rootOff.companions[0].folder, rootOff.inboxFolder], [null, 'Inbox']);
-
-  const outside = path.join(fixture, 'AI 报告.md');
-  await fs.writeFile(outside, '---\ntitle: x\n---\n报告正文\n');
-  const info = await request('inspect_markdown_file', { file: outside });
-  assert.equal(info.insideVault, null);
-  assert.equal(info.stem, 'AI 报告');
-  const imported = await request('import_markdown_file', { file: outside, folder: 'Inbox', name: 'AI 报告', idempotencyKey: 'file-1' });
-  assert.equal(imported.path, 'Inbox/AI 报告.md');
-  assert.equal(await fs.readFile(path.join(vault, imported.path), 'utf8'), '---\ntitle: x\n---\n报告正文\n');
-  assert.equal(await fs.readFile(outside, 'utf8'), '---\ntitle: x\n---\n报告正文\n');
-  // An import without a folder still lands in the vault root.
-  assert.equal((await request('import_markdown_file', { file: outside, name: '无目录' })).path, '无目录.md');
-  const own = await request('inspect_markdown_file', { file: path.join(vault, imported.path) });
-  assert.equal(own.insideVault.name, 'vault');
-  assert.equal(await request('import_markdown_file', { file: path.join(vault, imported.path), folder: 'Inbox' }), 'ALREADY_IN_VAULT');
-  assert.equal(await request('inspect_markdown_file', { file: path.join(fixture, 'missing.md') }), 'NOT_REGULAR_FILE');
-  assert.equal(await request('inspect_markdown_file', { file: 'relative.md' }), 'INVALID_PATH');
 });
 
-test('the host-resolved partner sets default folders, and .md opens offer an import', async () => {
+test('the host-resolved partner sets default folders', async () => {
   const vm = require('node:vm');
   const main = await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8');
   let settings = { inbox_folder: 'Inbox' };
@@ -751,20 +797,13 @@ test('the host-resolved partner sets default folders, and .md opens offer an imp
   const dispatched = [];
   const results = [];
   const sent = [];
-  const forms = [];
-  let formAnswer = { ok: true, outcome: 'cancel' };
   let folderRulesDown = false;
   const { resolve_companion_folders: resolveFolders } = require('../obsidian-vault/node/tools/vault.cjs');
-  const confirms = [];
-  let confirmAnswers = [];
   const bots = { 'session-bot': { kind: 'bot', id: 'bot-1', label: '小助手' }, 'session-task': { kind: 'task', id: 'session-task', label: '普通任务' } };
   vm.runInNewContext(main, {
-    setTimeout: (fn) => setTimeout(fn, 0),
     crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
     cindy: {
       onHostMessage: (handler) => { listener = handler; },
-      confirm: async (spec) => { confirms.push(spec); return confirmAnswers.shift() || { ok: true, confirmed: false }; },
-      form: async (spec) => { forms.push(spec); return formAnswer; },
       send: async (message) => (message.type === 'tool-result' ? results : sent).push(message),
       targets: {
         resolve: async ({ session, target }) => {
@@ -782,10 +821,6 @@ test('the host-resolved partner sets default folders, and .md opens offer an imp
             return { ok: true, result: await resolveFolders(JSON.parse(JSON.stringify(params))) };
           }
           if (method === 'check_folder') return { ok: true, result: { folder: params.folder.replace(/\/+$/, '') } };
-          if (method === 'inspect_markdown_file') {
-            return { ok: true, result: { name: 'r.md', stem: 'r', insideVault: params.file.startsWith('/vault/') ? { id: 'v' } : null, vaults: [{ id: 'v', name: 'Vault' }], defaultVault: 'v', inboxFolder: 'Inbox' } };
-          }
-          if (method === 'import_markdown_file') return { ok: true, result: { vault: { id: 'v', name: 'Vault' }, path: params.folder + '/r.md' } };
           return { ok: true, result: { vault: { id: 'v', name: 'Vault' }, path: params.path || 'x.md', action: 'created' } };
         },
       },
@@ -843,31 +878,13 @@ test('the host-resolved partner sets default folders, and .md opens offer an imp
   assert.deepEqual(dispatched.slice(dispatchedBefore).map((call) => call.method).filter((method) => method !== 'resolve_companion_folders'), ['check_folder']);
   folderRulesDown = false;
 
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
-  const open = async (file, requestId) => {
-    await listener({ type: 'event', name: 'open-file', requestId, deadline: Date.now() + 15000, data: { path: file } });
-    await settle();
-  };
-  await open('/vault/in.md', 'r1');
-  assert.deepEqual(plain(sent.at(-1)), { type: 'file-open-result', requestId: 'r1', ok: false });
-  formAnswer = { ok: true, outcome: 'submit', values: { vault: 'v', folder: '伙伴/Writer', customFolder: '', name: 'r' } };
-  confirmAnswers = [{ ok: false, errorCode: 'BUSY' }, { ok: true, confirmed: true }];
-  await open('/tmp/r.md', 'r2');
-  assert.equal(confirms.length, 2);
-  assert.ok(confirms.every((spec) => spec.confirmText.length <= 12 && spec.cancelText.length <= 12));
-  assert.match(confirms[1].body, /伙伴\/Writer\/r\.md/);
-  assert.equal(lastCall('open_in_obsidian').params.path, '伙伴/Writer/r.md');
-  assert.deepEqual(plain(sent.at(-1)), { type: 'file-open-result', requestId: 'r2', ok: true });
-  assert.deepEqual(plain(forms.at(-1).fields.find((field) => field.key === 'folder').options.map((option) => option.value)), ['Inbox', '伙伴/小助手', '伙伴/Writer']);
-  assert.equal(lastCall('import_markdown_file').params.folder, '伙伴/Writer');
-  formAnswer = { ok: true, outcome: 'action', action: 'open' };
-  await open('/tmp/r.md', 'r3');
-  assert.equal(lastCall('open_with_default_app').params.file, '/tmp/r.md');
-  settings = { ...settings, md_open_prompt: false };
-  const before = forms.length;
-  await open('/tmp/r.md', 'r4');
-  assert.deepEqual(plain(sent.at(-1)), { type: 'file-open-result', requestId: 'r4', ok: false });
-  assert.equal(forms.length, before);
+  // Old settings and delayed file-open events must not bring the removed opener back.
+  settings = { ...settings, md_open_prompt: true };
+  const callsBeforeOpen = dispatched.length;
+  const messagesBeforeOpen = sent.length;
+  await listener({ type: 'event', name: 'open-file', requestId: 'old-open', data: { path: '/outside.md' } });
+  assert.equal(dispatched.length, callsBeforeOpen);
+  assert.equal(sent.length, messagesBeforeOpen);
 });
 
 // Stands in for the official Obsidian CLI: answers from `responses`, records every call in `log`.
@@ -1022,11 +1039,14 @@ test('workbench editor reads the exact file text and saves it back without touch
   assert.equal(read.hasBom, true);
   assert.equal(await request('read_note_source', { path: 'Notes/Missing.md' }), 'NOTE_NOT_FOUND');
 
+  const cold = await request('open_note_editor', { path: 'Notes/Edit.md', deferMetadata: true });
+  assert.deepEqual(cold, { note: { path: 'Notes/Edit.md', title: 'Edit' }, source: read, metadataPending: true });
   const opened = await request('open_note_editor', { path: 'Notes/Edit.md' });
   assert.deepEqual(opened.source, read);
   assert.equal(opened.note.path, 'Notes/Edit.md');
   assert.deepEqual(opened.note.tags, ['a']);
   assert.deepEqual(opened.note.backlinks.map((link) => link.path), ['Notes/Other.md']);
+  assert.deepEqual(await request('open_note_editor', { path: 'Notes/Edit.md', deferMetadata: true }), opened);
   assert.deepEqual(await request('open_note_editor', { title: 'Edit' }), opened);
   const other = await request('open_note_editor', { title: 'Other' });
   assert.equal(other.note.outlinks[0].resolvedPath, 'Notes/Edit.md');
@@ -1311,4 +1331,153 @@ test('the native workbench uses its own channel and enforces write rules', { tim
   delete settings.vault_write_policies;
   assert.equal((await call('save_note_source', attempt)).structuredContent.action, 'edited');
   assert.equal((await read('Local.md')), '# New\n');
+});
+
+test('edits by Cindy or a partner are logged with who made them, and what they changed can be shown again', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-changes-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(vault);
+  const original = '# 计划\n\n第一段\n\n第二段\n';
+  await fs.writeFile(path.join(vault, 'Plan.md'), original);
+  await fs.writeFile(path.join(vault, 'Mine.md'), 'mine\n');
+  const request = vaultWorker(t, vault);
+  const partner = { kind: 'partner', id: 'bot-1', name: '小助手' };
+
+  // An edit nobody claimed (the reader's own, or a tool without a session) is not logged.
+  await request('write_note', { path: 'Mine.md', mode: 'append', content: 'x' });
+  assert.deepEqual((await request('list_unseen_changes')).notes, []);
+
+  await request('write_note', { path: 'Plan.md', mode: 'append', content: '第三段', _actor: partner });
+  let found = await request('read_note_changes', { path: 'Plan.md' });
+  assert.equal(found.intact, true);
+  assert.equal(found.baseline, original);
+  assert.equal(found.unseen.length, 1);
+  assert.deepEqual(found.unseen[0].actor, partner);
+  assert.equal(found.created, false);
+
+  // The same author carrying on is one entry that still starts from the text before the first edit.
+  await request('write_note', { path: 'Plan.md', mode: 'append', content: '第四段', _actor: partner });
+  found = await request('read_note_changes', { path: 'Plan.md' });
+  assert.equal(found.unseen.length, 1);
+  assert.equal(found.baseline, original);
+
+  // Somebody else in between starts a new entry; the baseline is still the oldest edit's.
+  await request('replace_in_note', { path: 'Plan.md', find: '第一段', replace: '首段', _actor: { kind: 'agent' } });
+  found = await request('read_note_changes', { path: 'Plan.md' });
+  assert.equal(found.unseen.length, 2);
+  assert.deepEqual(found.unseen[0].actor, { kind: 'agent' });
+  assert.equal(found.baseline, original);
+  assert.deepEqual((await request('list_unseen_changes')).notes.map((note) => [note.path, note.count]), [['Plan.md', 2]]);
+
+  // Without the baseline the reply is small.
+  assert.equal((await request('read_note_changes', { path: 'Plan.md', withBaseline: false })).baseline, null);
+
+  // A write from another program means the file is no longer what the log describes: nothing is marked.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await fs.appendFile(path.join(vault, 'Plan.md'), '外部\n');
+  found = await request('read_note_changes', { path: 'Plan.md' });
+  assert.equal(found.intact, false);
+  assert.equal(found.baseline, null);
+
+  // The reader taking the changes in clears them.
+  await request('mark_changes_seen', { path: 'Plan.md' });
+  assert.deepEqual((await request('list_unseen_changes')).notes, []);
+  assert.equal((await request('read_note_changes', { path: 'Plan.md' })).unseen.length, 0);
+
+  // A note the partner created has no text from before it.
+  await request('write_note', { path: 'New.md', content: '新笔记\n', _actor: partner });
+  found = await request('read_note_changes', { path: 'New.md' });
+  assert.equal(found.created, true);
+  assert.equal(found.baseline, null);
+  const source = await request('read_note_source', { path: 'New.md' });
+  await request('save_note_source', { path: 'New.md', content: '新笔记\n改\n', expectedMtimeMs: source.mtimeMs });
+  // An autosave is not the reader looking at the changes: they stay until the page says they were seen.
+  assert.deepEqual((await request('list_unseen_changes')).notes.map((note) => note.path), ['New.md']);
+});
+
+test('a run of edits by different authors keeps its first baseline when the last author carries on', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-run-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(vault);
+  const original = '# 计划\n\n第一段\n\n第二段\n';
+  await fs.writeFile(path.join(vault, 'Plan.md'), original);
+  const request = vaultWorker(t, vault);
+  const partner = { kind: 'partner', id: 'bot-1', name: '小助手' };
+
+  // Cindy edits first, then a partner edits twice in a row (the second edit joins the partner's entry).
+  await request('replace_in_note', { path: 'Plan.md', find: '第一段', replace: '首段', _actor: { kind: 'agent' } });
+  await request('write_note', { path: 'Plan.md', mode: 'append', content: '第三段', _actor: partner });
+  await request('write_note', { path: 'Plan.md', mode: 'append', content: '第四段', _actor: partner });
+
+  const found = await request('read_note_changes', { path: 'Plan.md' });
+  assert.equal(found.intact, true);
+  assert.equal(found.unseen.length, 2);
+  // Both authors' work is one run that starts from the text before Cindy's edit.
+  assert.equal(found.baseline, original);
+  assert.deepEqual(found.baselineActors.map((actor) => actor.kind).sort(), ['agent', 'partner']);
+});
+
+test('only the edits the page was told about are marked as seen, and saving does not mark any', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-seen-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(vault);
+  await fs.writeFile(path.join(vault, 'Plan.md'), '# 计划\n\n第一段\n');
+  const request = vaultWorker(t, vault);
+  const partner = { kind: 'partner', id: 'bot-1', name: '小助手' };
+
+  await request('write_note', { path: 'Plan.md', mode: 'append', content: '第二段', _actor: partner });
+  const opened = await request('read_note_changes', { path: 'Plan.md' });
+
+  // The reader types: the editor saves. That is not the reader taking the changes in.
+  const source = await request('read_note_source', { path: 'Plan.md' });
+  await request('save_note_source', { path: 'Plan.md', content: source.content + '我写的\n', expectedMtimeMs: source.mtimeMs });
+  assert.equal((await request('read_note_changes', { path: 'Plan.md', withBaseline: false })).unseen.length, 1);
+
+  // An edit arrives after the page asked, and was never shown.
+  await request('write_note', { path: 'Plan.md', mode: 'append', content: '第三段', _actor: { kind: 'agent' } });
+  await request('mark_changes_seen', { path: 'Plan.md', upTo: opened.latestId });
+  const later = await request('read_note_changes', { path: 'Plan.md', withBaseline: false });
+  assert.equal(later.unseen.length, 1);
+  assert.deepEqual(later.unseen[0].actor, { kind: 'agent' });
+
+  // Without a limit everything logged so far is seen.
+  await request('mark_changes_seen', { path: 'Plan.md' });
+  assert.equal((await request('read_note_changes', { path: 'Plan.md', withBaseline: false })).unseen.length, 0);
+});
+
+test('the editor change layer keeps the same state while a note has no marks', async (t) => {
+  const editorDir = path.join(__dirname, '../scripts/editor');
+  if (!(await fs.stat(path.join(editorDir, 'node_modules')).catch(() => null))) {
+    t.skip('run npm ci in scripts/editor to test the editor');
+    return;
+  }
+  // The editor's own imports are written for a bundler, so bundle it the way the page does.
+  const { build } = require(path.join(editorDir, 'node_modules/esbuild'));
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-editor-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const bundled = path.join(folder, 'editor.mjs');
+  // One bundle for the layer and the state library, so both use the same copy of @codemirror/state.
+  await build({
+    stdin: {
+      contents: "export { changeLayer, addHunks } from './src/entry.js'; export { EditorState } from '@codemirror/state';",
+      resolveDir: editorDir,
+    },
+    bundle: true, format: 'esm', platform: 'node', outfile: bundled, logLevel: 'silent',
+  });
+  const { changeLayer, addHunks, EditorState } = await import(require('node:url').pathToFileURL(bundled).href);
+
+  // Typing in an unmarked note must not create a new layer state: every new state wakes the page.
+  let state = EditorState.create({ doc: 'hello', extensions: [changeLayer] });
+  const before = state.field(changeLayer);
+  for (const character of 'abc') state = state.update({ changes: { from: state.doc.length, insert: character } }).state;
+  assert.equal(state.field(changeLayer), before);
+
+  // Marks are still added and follow the text while the reader types.
+  state = state.update({ effects: addHunks.of([{ id: 1, from: 0, to: 5, deleted: false, tail: false }]) }).state;
+  assert.equal(state.field(changeLayer).hunks.length, 1);
+  state = state.update({ changes: { from: 0, insert: '>> ' } }).state;
+  assert.deepEqual(state.field(changeLayer).hunks.map((hunk) => [hunk.from, hunk.to]), [[3, 8]]);
 });

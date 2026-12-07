@@ -2,7 +2,7 @@
   "name": "Obsidian 知识库",
   "description": "在 Cindy 中读写本机 Obsidian 笔记：搜索引用、浏览双链、记录日记、保存对话和编辑白板。",
   "whenToUse": "用户想在本机 Obsidian 知识库（Vault）中浏览目录、搜索或阅读笔记、创建/编辑/替换/移入回收站笔记、管理标签或 Frontmatter 属性、读写每日日记（Daily Note）、分析双链与孤立笔记、编辑 Canvas 白板，或打开知识库工作台与桌面端 Obsidian 时找我",
-  "mainView": { "title": "Obsidian 本机工作台" },
+  "mainView": { "title": "Obsidian 知识库" },
   "tools": {
     "vault_status": {
       "description": "查看本机已登记的 Obsidian 知识库列表、写入规则（只读/允许目录）、Obsidian CLI 状态，以及当前库的概览统计（笔记数、双链数、未完待办、高频标签摘要、日记与收件箱目录、近期修改笔记）。在伙伴对话中还返回该伙伴的专属文件夹（summary.defaultFolder）。首次摸底知识库时优先调用；查看完整标签列表请用 list_tags。"
@@ -74,6 +74,9 @@
     "open_note_editor": {
       "description": "仅供工作台调用：一次读取编辑器所需的笔记原文、修改时间、标签和双链。超过 1 MB 时返回只读预览。"
     },
+    "read_note_image": {
+      "description": "仅供工作台调用：按笔记路径解析并分段读取知识库内的图片附件。"
+    },
     "read_note_source": {
       "description": "仅供工作台调用：读取一篇笔记的完整原文（含 Frontmatter）和修改时间，用于在工作台里编辑；超过 1 MB 的笔记会拒绝。模型读取笔记请用 read_note。"
     },
@@ -142,6 +145,42 @@
         },
         "/properties/idempotencyKey": {
           "description": "防止重复保存的请求编号。"
+        }
+      }
+    },
+    "read_note_changes": {
+      "description": "仅供工作台调用：读取 Cindy 或伙伴对一篇笔记做过、用户还没看过的修改（谁改的、什么时候），以及修改之前的原文，用来在编辑器里标出改了什么。模型不需要调用。",
+      "parameters": {
+        "/properties/path": {
+          "description": "笔记的库内相对路径（.md）。"
+        },
+        "/properties/vault": {
+          "description": "可选：已登记知识库的 ID、名称或路径。"
+        },
+        "/properties/withBaseline": {
+          "description": "可选：是否一并返回修改之前的原文，默认返回。只想知道是谁改的时传 false。"
+        }
+      }
+    },
+    "list_unseen_changes": {
+      "description": "仅供工作台调用：列出有 Cindy 或伙伴的修改、用户还没看过的笔记，用来在目录里加标记。模型不需要调用。",
+      "parameters": {
+        "/properties/vault": {
+          "description": "可选：已登记知识库的 ID、名称或路径。"
+        }
+      }
+    },
+    "mark_changes_seen": {
+      "description": "仅供工作台调用：标记用户已经看过一篇笔记里 Cindy 或伙伴的修改。模型不需要调用。",
+      "parameters": {
+        "/properties/upTo": {
+          "description": "可选：页面已知的最新修改记录编号（read_note_changes 返回的 latestId）。之后新增的修改不会被标为已看。"
+        },
+        "/properties/path": {
+          "description": "笔记的库内相对路径（.md）。"
+        },
+        "/properties/vault": {
+          "description": "可选：已登记知识库的 ID、名称或路径。"
         }
       }
     }

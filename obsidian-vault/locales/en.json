@@ -2,7 +2,7 @@
   "name": "Obsidian Vault",
   "description": "Work with local Obsidian notes in Cindy: search, cite, follow links, keep Daily Notes, save chats and edit Canvas boards.",
   "whenToUse": "Use when the user wants to browse folders, search, read, create, edit, replace text in, or move local Obsidian notes to trash, manage tags or frontmatter properties, read or update Daily Notes, analyze wikilinks/backlinks/orphans, edit Canvas boards, or open the Obsidian workbench or desktop app.",
-  "mainView": { "title": "Obsidian Local Workbench" },
+  "mainView": { "title": "Obsidian Vault" },
   "tools": {
     "vault_status": {
       "description": "Inspect registered local Obsidian vaults, write policies (read-only/allowed folders), Obsidian CLI status, and active vault summary (note/link/task counts, top tag overview, daily/inbox folders, recent notes). In a partner conversation it also returns that partner's own folder (summary.defaultFolder). Call first for vault discovery; use list_tags for the full vault tag list.",
@@ -356,6 +356,9 @@
     "open_note_editor": {
       "description": "Workbench only: read note text, modification time, tags, and links in one request. Notes over 1 MB return a read-only preview."
     },
+    "read_note_image": {
+      "description": "Workbench only: resolve and read a vault image in chunks relative to a note."
+    },
     "read_note_source": {
       "description": "Workbench only: read the full text of a note (including frontmatter) and its modification time for editing in the workbench. Notes over 1 MB are refused. Models should use read_note."
     },
@@ -447,6 +450,42 @@
         },
         "/properties/idempotencyKey": {
           "description": "Request ID that prevents duplicate saves."
+        }
+      }
+    },
+    "read_note_changes": {
+      "description": "Workbench only: read the edits Cindy or a partner made to a note that the user has not seen yet (who and when), and the note's text from before them, so the editor can mark what changed. Models do not need to call this.",
+      "parameters": {
+        "/properties/path": {
+          "description": "Vault-relative path of the note (.md)."
+        },
+        "/properties/vault": {
+          "description": "Optional: ID, name or path of a registered vault."
+        },
+        "/properties/withBaseline": {
+          "description": "Optional: also return the text from before the edits. Defaults to true. Pass false to learn only who made them."
+        }
+      }
+    },
+    "list_unseen_changes": {
+      "description": "Workbench only: list notes that Cindy or a partner changed and the user has not looked at, to mark them in the folder tree. Models do not need to call this.",
+      "parameters": {
+        "/properties/vault": {
+          "description": "Optional: ID, name or path of a registered vault."
+        }
+      }
+    },
+    "mark_changes_seen": {
+      "description": "Workbench only: record that the user has looked at the edits Cindy or a partner made to a note. Models do not need to call this.",
+      "parameters": {
+        "/properties/upTo": {
+          "description": "Optional: newest edit ID the page knew about (latestId from read_note_changes). Edits logged after it stay unseen."
+        },
+        "/properties/path": {
+          "description": "Vault-relative path of the note (.md)."
+        },
+        "/properties/vault": {
+          "description": "Optional: ID, name or path of a registered vault."
         }
       }
     }

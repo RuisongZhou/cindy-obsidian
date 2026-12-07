@@ -10,6 +10,108 @@ const vault = join(here, '..', '..', 'obsidian-vault');
 const pagePath = join(vault, 'ui', 'page.html');
 const noticesPath = join(vault, 'THIRD_PARTY_NOTICES.md');
 
+function replaceEditorSource(source, pattern, replacement) {
+  if (!pattern.test(source)) throw new Error('Atomic Editor image adapter needs updating: ' + pattern);
+  return source.replace(pattern, replacement);
+}
+
+// The pinned table widget assigns raw Markdown URLs to img.src. Supply the
+// workbench renderer at creation and editing time, before any request starts.
+const workbenchImageAdapter = {
+  name: 'workbench-images',
+  setup(build) {
+    build.onLoad({ filter: /(?:table-widget|wiki-links)\.js$/ }, ({ path }) => {
+      if (!path.split(sep).includes('atomic-editor') && !path.includes('@atomic-editor')) return;
+      let contents = readFileSync(path, 'utf8');
+      if (path.endsWith('table-widget.js')) {
+        contents = replaceEditorSource(contents, /\/\/ Scan raw markdown for[\s\S]*?(?=\/\/ ---- position resolution)/, `
+const tableImagesFacet = Facet.define({ combine: (values) => values[0] });
+const cellImageRefs = new WeakMap();
+function resizeTableImage(cell, view, renderer, raw, ref, width) {
+    if (!cell.isConnected || view.state.readOnly || cell.dataset.raw !== raw) return;
+    const table = cell.closest('.cm-atomic-table');
+    const range = findCurrentTableRange(view, table);
+    if (!range) return;
+    const row = cellRowIndex(cell);
+    const header = view.state.doc.lineAt(range.from).number;
+    const line = view.state.doc.line(row < 0 ? header : header + row + 2);
+    let start = line.text.length - line.text.trimStart().length;
+    if (line.text[start] === '|') start++;
+    let columns = cellColIndex(cell);
+    for (const match of line.text.matchAll(/\\\\[\\s\\S]|\\|/g)) {
+        if (!columns) break;
+        if (match[0] !== '|' || match.index < start) continue;
+        start = match.index + 1;
+        columns--;
+    }
+    start += line.text.slice(start).length - line.text.slice(start).trimStart().length;
+    if (columns || line.text.slice(start, start + raw.length) !== raw) return;
+    const source = raw.slice(ref.from, ref.to);
+    const insert = renderer.resizeSource(source, ref, width, true);
+    if (insert !== source) view.dispatch({
+        changes: { from: line.from + start + ref.from, to: line.from + start + ref.to, insert },
+        userEvent: 'input.resize',
+    });
+}
+function refreshCellPreview(cell, view) {
+    const renderer = view.state.facet(tableImagesFacet);
+    const raw = cell.dataset.raw ?? '';
+    const refs = renderer?.parse(raw, view.state.doc) ?? [];
+    const key = refs.length ? JSON.stringify([raw, refs]) : undefined;
+    if (cellImageRefs.get(cell) === key) return;
+    cellImageRefs.set(cell, key);
+    cell.querySelector(':scope > .cm-atomic-table-cell-preview')?.remove();
+    if (!refs.length) {
+        delete cell.dataset.hasImage;
+        return;
+    }
+    cell.dataset.hasImage = 'true';
+    const preview = document.createElement('div');
+    preview.className = 'cm-atomic-table-cell-preview';
+    preview.contentEditable = 'false';
+    preview.append(...refs.map((ref) => renderer.render(ref, (width) => resizeTableImage(cell, view, renderer, raw, ref, width))));
+    cell.append(preview);
+}
+`);
+        contents = replaceEditorSource(contents, /refreshCellPreview\(cell\);/g, 'refreshCellPreview(cell, view);');
+        // Keep the cell DOM for same-size tables, but reconcile it with the current document.
+        // Input handlers already update dataset.raw, so their own dispatches preserve the caret.
+        contents = replaceEditorSource(contents, /    \/\/ Structure-only equality\.[\s\S]*?(?=    toDOM\(view\) \{)/, `
+    updateDOM(wrap, view, previous) {
+        const { header, rows } = this.model;
+        if (previous.readOnly !== this.readOnly || previous.model.header.length !== header.length ||
+            previous.model.rows.length !== rows.length) return false;
+        const values = header.concat(rows.flatMap((row) => header.map((_, col) => row[col] ?? '')));
+        getAllCells(wrap).forEach((cell, index) => {
+            const raw = values[index];
+            if (cell.dataset.raw !== raw) {
+                const source = getCellSource(cell);
+                const offset = getCaretCharOffset(source);
+                cell.dataset.raw = raw;
+                renderCellSourceDecorated(source);
+                if (offset !== null) {
+                    setCaretCharOffset(source, offset);
+                    updateActiveMarkForSource(source);
+                }
+            }
+            refreshCellPreview(cell, view);
+        });
+        return true;
+    }
+`);
+        contents = replaceEditorSource(contents, /if \(!changeAffectsTables\(tr, deco\)\)/,
+          'if (!changeAffectsTables(tr, deco) && !tr.state.facet(tableImagesFacet)?.refreshOnChange(tr))');
+        contents = replaceEditorSource(contents, /(?=        \.\.\.\(config\.onLinkClick)/, '        ...(config.images ? [tableImagesFacet.of(config.images)] : []),\n');
+      } else {
+        // An image embed is handled by the image widget, including embeds with a width.
+        contents = replaceEditorSource(contents, /if \(link.label \|\|/, 'if (this.config.ignoreLink?.(link, this.view.state.doc) || link.label ||');
+        contents = replaceEditorSource(contents, /if \(!isSingleLineRange\(state, link.from, link.to\)\)/, 'if (config.ignoreLink?.(link, state.doc) || !isSingleLineRange(state, link.from, link.to))');
+      }
+      return { contents };
+    });
+  },
+};
+
 const result = await build({
   entryPoints: [join(here, 'src', 'entry.js')],
   bundle: true,
@@ -22,6 +124,7 @@ const result = await build({
   charset: 'ascii',
   metafile: true,
   logLevel: 'warning',
+  plugins: [workbenchImageAdapter],
 });
 
 let script = result.outputFiles[0].text;

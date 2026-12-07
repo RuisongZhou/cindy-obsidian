@@ -2,7 +2,7 @@
   "name": "Obsidian 보관함",
   "description": "Cindy에서 로컬 Obsidian 노트를 다룹니다. 검색·인용, 링크 탐색, 데일리 노트, 대화 저장, Canvas 편집을 지원합니다.",
   "whenToUse": "로컬 Obsidian 보관함에서 폴더 탐색, 노트 검색·읽기, 생성·편집·문자열 교체·휴지통 이동, 태그 및 프런트매터 관리, 데일리 노트 기록, 링크·고립 노트 분석, Canvas 편집, 또는 작업대 및 데스크톱 Obsidian 실행이 필요할 때 사용합니다.",
-  "mainView": { "title": "Obsidian 로컬 작업대" },
+  "mainView": { "title": "Obsidian 보관함" },
   "tools": {
     "vault_status": {
       "description": "등록된 보관함 목록, 쓰기 규칙, Obsidian CLI 상태, 선택한 보관함의 요약 통계(노트·링크·미완료 작업 수, 주요 태그, 최근 노트)를 확인합니다. 파트너 대화에서는 해당 파트너 전용 폴더(summary.defaultFolder)도 반환합니다. 전체 태그 목록은 list_tags를 사용하세요."
@@ -114,6 +114,9 @@
     "open_note_editor": {
       "description": "작업대 전용: 노트 원문, 수정 시간, 태그, 링크를 한 번에 읽습니다. 1 MB를 넘는 노트는 읽기 전용 미리보기를 반환합니다."
     },
+    "read_note_image": {
+      "description": "작업대 전용: 노트의 경로를 기준으로 보관함 내 이미지를 찾아 분할해서 읽습니다."
+    },
     "read_note_source": {
       "description": "작업대 전용: 작업대에서 편집하기 위해 노트의 전체 텍스트(프론트매터 포함)와 수정 시간을 읽습니다. 1 MB를 넘는 노트는 거부됩니다. 모델은 read_note를 사용하세요."
     },
@@ -182,6 +185,42 @@
         },
         "/properties/idempotencyKey": {
           "description": "중복 저장을 막는 요청 ID."
+        }
+      }
+    },
+    "read_note_changes": {
+      "description": "작업대 전용: Cindy 또는 파트너가 노트에 가한, 사용자가 아직 보지 않은 수정(누가, 언제)과 수정 전의 본문을 읽어 편집기에서 바뀐 부분을 표시하는 데 사용합니다. 모델이 호출할 필요는 없습니다.",
+      "parameters": {
+        "/properties/path": {
+          "description": "노트의 보관소 내 상대 경로(.md)."
+        },
+        "/properties/vault": {
+          "description": "선택: 등록된 보관소의 ID, 이름 또는 경로."
+        },
+        "/properties/withBaseline": {
+          "description": "선택: 수정 전 본문도 함께 반환할지 여부. 기본값은 true입니다. 누가 수정했는지만 알고 싶다면 false를 전달하세요."
+        }
+      }
+    },
+    "list_unseen_changes": {
+      "description": "작업대 전용: Cindy 또는 파트너가 수정했지만 사용자가 아직 보지 않은 노트를 나열하여 폴더 트리에 표시하는 데 사용합니다. 모델이 호출할 필요는 없습니다.",
+      "parameters": {
+        "/properties/vault": {
+          "description": "선택: 등록된 보관소의 ID, 이름 또는 경로."
+        }
+      }
+    },
+    "mark_changes_seen": {
+      "description": "작업대 전용: Cindy 또는 파트너가 노트에 가한 수정을 사용자가 확인했음을 기록합니다. 모델이 호출할 필요는 없습니다.",
+      "parameters": {
+        "/properties/upTo": {
+          "description": "선택: 페이지가 알고 있는 최신 변경 기록 ID(read_note_changes의 latestId). 그 이후의 변경은 확인하지 않은 상태로 남습니다."
+        },
+        "/properties/path": {
+          "description": "노트의 보관소 내 상대 경로(.md)."
+        },
+        "/properties/vault": {
+          "description": "선택: 등록된 보관소의 ID, 이름 또는 경로."
         }
       }
     }

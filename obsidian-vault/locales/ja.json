@@ -2,7 +2,7 @@
   "name": "Obsidian ボールト",
   "description": "Cindy でローカルの Obsidian ノートを操作。検索・引用、リンク探索、デイリーノート、会話の保存、Canvas 編集に対応します。",
   "whenToUse": "ローカルの Obsidian ボールトでフォルダー一覧、ノート検索・閲覧、作成・編集・文字列置換・ゴミ箱移動、タグやフロントマター管理、デイリーノート記録、リンク・孤立ノート分析、Canvas 編集、またはワークベンチや Obsidian アプリ起動を行うときに使用します。",
-  "mainView": { "title": "Obsidian ローカル作業台" },
+  "mainView": { "title": "Obsidian ボールト" },
   "tools": {
     "vault_status": {
       "description": "登録済みボールト一覧、書き込みルール、Obsidian CLI の状態、選択中ボールトの概要統計（ノート数・リンク数・未完了タスク・主要タグ・最近のノート）を確認します。パートナーの会話では、そのパートナー専用フォルダー（summary.defaultFolder）も返します。タグ一覧全体は list_tags を使用してください。"
@@ -114,6 +114,9 @@
     "open_note_editor": {
       "description": "ワークベンチ専用：ノートの原文、更新時刻、タグ、リンクをまとめて取得します。1 MB を超えるノートは読み取り専用のプレビューを返します。"
     },
+    "read_note_image": {
+      "description": "ワークベンチ専用：ノートのパスを基準に保管庫内の画像を見つけ、分割して読み込みます。"
+    },
     "read_note_source": {
       "description": "ワークベンチ専用：ワークベンチで編集するために、ノートの全文（フロントマターを含む）と更新時刻を読み取ります。1 MB を超えるノートは拒否されます。モデルは read_note を使ってください。"
     },
@@ -182,6 +185,42 @@
         },
         "/properties/idempotencyKey": {
           "description": "重複保存を防ぐリクエスト ID。"
+        }
+      }
+    },
+    "read_note_changes": {
+      "description": "ワークベンチ専用：Cindy またはパートナーがノートに加えた、ユーザーがまだ見ていない変更（誰がいつ）と、変更前の本文を読み取り、エディターで変更箇所を示すために使います。モデルが呼び出す必要はありません。",
+      "parameters": {
+        "/properties/path": {
+          "description": "ノートの保管庫内の相対パス（.md）。"
+        },
+        "/properties/vault": {
+          "description": "任意：登録済み保管庫の ID、名前、またはパス。"
+        },
+        "/properties/withBaseline": {
+          "description": "任意：変更前の本文も返すかどうか。既定は true。誰が変更したかだけを知りたい場合は false を渡します。"
+        }
+      }
+    },
+    "list_unseen_changes": {
+      "description": "ワークベンチ専用：Cindy またはパートナーが変更し、ユーザーがまだ見ていないノートを一覧し、フォルダーツリーに印を付けるために使います。モデルが呼び出す必要はありません。",
+      "parameters": {
+        "/properties/vault": {
+          "description": "任意：登録済み保管庫の ID、名前、またはパス。"
+        }
+      }
+    },
+    "mark_changes_seen": {
+      "description": "ワークベンチ専用：Cindy またはパートナーがノートに加えた変更をユーザーが確認したことを記録します。モデルが呼び出す必要はありません。",
+      "parameters": {
+        "/properties/upTo": {
+          "description": "任意：ページが把握している最新の変更記録 ID（read_note_changes の latestId）。それ以降の変更は未確認のままになります。"
+        },
+        "/properties/path": {
+          "description": "ノートの保管庫内の相対パス（.md）。"
+        },
+        "/properties/vault": {
+          "description": "任意：登録済み保管庫の ID、名前、またはパス。"
         }
       }
     }

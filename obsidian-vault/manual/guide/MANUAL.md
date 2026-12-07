@@ -21,7 +21,7 @@
 | 在桌面端 Obsidian 应用打开文件或知识库 | `open_in_obsidian` | 库已在 Obsidian 中打开且官方 CLI 可用时用 CLI，否则精确路径 `obsidian://` URI |
 | 在 Cindy 内打开可视化交互工作台 | `open_workbench` | 用于让用户图形化浏览、保存笔记、记录日记或调整写入规则 |
 
-内部专用工具：`complete_notes`、`pick_vault_dir`、`write_receipt`、`set_vault_write_policy` 仅供宿主 `@` 补全与工作台页面调用（`visibility: ["app"]`），模型日常任务无需也不应调用。
+内部专用工具：`complete_notes`、`pick_vault_dir`、`write_receipt`、`set_vault_write_policy`、`read_note_changes`、`list_unseen_changes`、`mark_changes_seen` 仅供宿主 `@` 补全与工作台页面调用（`visibility: ["app"]`），模型日常任务无需也不应调用。
 
 ## 2. 安全边界与数据无损原则
 

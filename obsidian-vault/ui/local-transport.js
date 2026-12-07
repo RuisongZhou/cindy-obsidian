@@ -3,7 +3,9 @@ const channelName = 'obsidian-local-workbench-v1';
 const receiptKey = 'obsidian-local-workbench-pending-write-v1';
 
 export class LocalWorkbench {
+  supportsExternalImages = true;
   #channel = new BroadcastChannel(channelName);
+  #settingsChannel = new BroadcastChannel('obsidian-vault');
   #pending = new Map();
   #context = { locale: navigator.language };
 
@@ -11,9 +13,15 @@ export class LocalWorkbench {
     this.#channel.onmessage = ({ data }) => {
       if (data?.kind === 'result') this.#pending.get(data.id)?.(data.result);
     };
+    this.#settingsChannel.onmessage = ({ data }) => {
+      if (data?.type === 'settings-changed') void this.#loadPreferences();
+    };
     window.addEventListener('pagehide', (event) => {
       if (event.persisted) return;
-      void Promise.resolve(this.onteardown?.()).finally(() => this.#channel.close());
+      void Promise.resolve(this.onteardown?.()).finally(() => {
+        this.#channel.close();
+        this.#settingsChannel.close();
+      });
     });
   }
 
@@ -26,6 +34,7 @@ export class LocalWorkbench {
       try {
         await this.callServerTool({ name: 'ping', arguments: {} }, { timeout: 250 });
         void this.#loadLocale();
+        void this.#loadPreferences();
         return;
       } catch (error) {
         if (attempt === 9) throw error;
@@ -39,9 +48,41 @@ export class LocalWorkbench {
       if (!result.ok) return;
       const { context } = await result.json();
       this.#context.locale = context?.uiLocale ?? context?.locale ?? navigator.language;
+      if (context?.theme === 'light' || context?.theme === 'dark') this.#context.theme = context.theme;
       this.onhostcontextchanged?.();
     } catch {
       // Keep the system locale if host context cannot be loaded.
+    }
+  }
+
+  async #loadPreferences() {
+    try {
+      const result = await fetch('/kv');
+      if (!result.ok) return;
+      const settings = await result.json();
+      if (!settings || typeof settings !== 'object') return;
+      const patch = {};
+      if (typeof settings.font_size === 'string') patch.fontSize = settings.font_size;
+      if (typeof settings.font_weight === 'string') patch.fontWeight = settings.font_weight;
+      if (typeof settings.line_height === 'string') patch.lineHeight = settings.line_height;
+      if (Object.keys(patch).length) this.onpreferencechanged?.(patch);
+    } catch {
+      // Preferences are optional when running outside the native host.
+    }
+  }
+
+  async savePreferences(patch) {
+    try {
+      const res = await fetch('/kv');
+      const latest = res.ok ? await res.json() : {};
+      if (!latest || typeof latest !== 'object' || Array.isArray(latest)) return;
+      if (typeof patch?.fontSize === 'string') latest.font_size = patch.fontSize;
+      if (typeof patch?.fontWeight === 'string') latest.font_weight = patch.fontWeight;
+      if (typeof patch?.lineHeight === 'string') latest.line_height = patch.lineHeight;
+      const saved = await fetch('/kv', { method: 'PUT', body: JSON.stringify(latest) });
+      if (saved.ok) this.#settingsChannel.postMessage({ type: 'settings-changed' });
+    } catch {
+      // Keep the local preference if host kv storage is unavailable.
     }
   }
 
@@ -79,9 +120,20 @@ export class LocalWorkbench {
     if (['http:', 'https:', 'mailto:'].includes(link.protocol)) window.open(link.href, '_blank', 'noopener,noreferrer');
   }
 
-  async storePendingWrite(state) {
-    if (state) localStorage.setItem(receiptKey, JSON.stringify(state));
-    else localStorage.removeItem(receiptKey);
+  async storePendingWrite(state, completedKey) {
+    const updateReceipt = () => {
+      const pendingKey = this.readPendingWrite()?.write?.key;
+      if (state) {
+        if (pendingKey && pendingKey !== state.write.key) {
+          throw new Error('Another workbench has a pending save');
+        }
+        localStorage.setItem(receiptKey, JSON.stringify(state));
+      } else if (pendingKey === completedKey) {
+        localStorage.removeItem(receiptKey);
+      }
+    };
+    if (navigator.locks) await navigator.locks.request(receiptKey, updateReceipt);
+    else updateReceipt();
   }
 
   readPendingWrite() {

@@ -2,13 +2,38 @@ const $ = (selector) => document.querySelector(selector);
 const fields = [
   { key: 'default_vault', legacy: 'defaultVault', fallback: '' },
   { key: 'inbox_folder', legacy: 'inboxFolder', fallback: 'Inbox' },
+  { key: 'companion_folder_root', fallback: '伙伴', allowEmpty: true },
   { key: 'daily_folder', legacy: 'dailyFolder', fallback: '' },
+  { key: 'font_size', fallback: 'default' },
+  { key: 'font_weight', fallback: 'medium' },
+  { key: 'line_height', fallback: 'default' },
   { key: 'insert_style', legacy: 'insertStyle', fallback: 'wikilink' },
 ];
 let baseline = null;
 let chinese = true;
+let hostTheme = '';
 const ui = (zh, en) => chinese ? zh : en;
 const message = (value, tone = '') => { $('#msg').textContent = value; $('#msg').dataset.tone = tone; };
+
+function detectTheme(explicit) {
+  if (explicit === 'light' || explicit === 'dark') return explicit;
+  const rootStyle = getComputedStyle(document.documentElement);
+  if (rootStyle.getPropertyValue('--color-text-primary').trim() || rootStyle.getPropertyValue('--text-primary').trim()) {
+    const rawColor = getComputedStyle(document.body).color;
+    const rgb = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)/.exec(rawColor);
+    if (rgb) {
+      const luminance = (0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3])) / 255;
+      return luminance < 0.5 ? 'light' : 'dark';
+    }
+  }
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+function syncTheme(explicit) {
+  const theme = detectTheme(explicit || hostTheme);
+  if (document.documentElement.dataset.theme !== theme) document.documentElement.dataset.theme = theme;
+  if (document.documentElement.style.colorScheme !== theme) document.documentElement.style.colorScheme = theme;
+}
 
 async function readSettings() {
   const response = await fetch('/kv');
@@ -23,6 +48,8 @@ async function localize() {
     const response = await fetch('/app-context');
     if (!response.ok) return;
     const { context } = await response.json();
+    if (context?.theme === 'light' || context?.theme === 'dark') hostTheme = context.theme;
+    syncTheme(hostTheme);
     chinese = /^(zh-CN|zh-Hans)(-|$)/i.test(context?.uiLocale ?? context?.locale ?? '');
     document.documentElement.lang = ui('zh-CN', 'en');
     for (const element of document.querySelectorAll('[data-en]')) {
@@ -35,7 +62,11 @@ async function localize() {
 }
 
 function values() {
-  return Object.fromEntries(fields.map(({ key, fallback }) => [key, $('#' + key).value.trim() || fallback]));
+  return Object.fromEntries(fields.map(({ key, fallback, allowEmpty }) => {
+    const control = $('#' + key);
+    const trimmed = control.value.trim();
+    return [key, allowEmpty ? trimmed : (trimmed || fallback)];
+  }));
 }
 
 function updateSaveButton() {
@@ -61,24 +92,35 @@ async function load() {
 
 function applySettings(settings) {
   for (const { key, legacy, fallback } of fields) {
-    const value = settings[key] ?? settings[legacy];
+    const value = legacy ? (settings[key] ?? settings[legacy]) : settings[key];
     const field = $('#' + key);
     field.value = typeof value === 'string' ? value : fallback;
-    if (key === 'insert_style' && !field.value) field.value = fallback;
+    if (['insert_style', 'font_size', 'font_weight', 'line_height'].includes(key) && !field.value) field.value = fallback;
   }
   baseline = values();
 }
 
+let scrollTimer = 0;
+window.addEventListener('scroll', () => {
+  document.documentElement.classList.add('is-scrolling');
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(() => document.documentElement.classList.remove('is-scrolling'), 900);
+}, { capture: true, passive: true });
+window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => syncTheme());
+new MutationObserver(() => syncTheme()).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
+syncTheme();
+
 $('#preferences').oninput = updateSaveButton;
+$('#preferences').onchange = updateSaveButton;
 $('#retry').onclick = load;
 $('#preferences').onsubmit = async (event) => {
   event.preventDefault();
   if ($('#save').disabled) return;
   const nextValues = values();
-  for (const key of ['inbox_folder', 'daily_folder']) {
+  for (const key of ['inbox_folder', 'companion_folder_root', 'daily_folder']) {
     const value = nextValues[key];
-    if (/^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:$|[/\\])/.test(value)) {
-      message(ui('收件箱和日记目录须使用库内相对路径。', 'Use vault-relative paths for the inbox and daily note folders.'), 'danger');
+    if (value && /^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:$|[/\\])/.test(value)) {
+      message(ui('收件箱、伙伴上级目录和日记目录须使用库内相对路径。', 'Use vault-relative paths for the inbox, partner root, and daily note folders.'), 'danger');
       $('#' + key).focus();
       return;
     }
@@ -91,7 +133,7 @@ $('#preferences').onsubmit = async (event) => {
     for (const { key, legacy } of fields) {
       if (nextValues[key] === baseline[key]) continue;
       latest[key] = nextValues[key];
-      delete latest[legacy];
+      if (legacy) delete latest[legacy];
     }
     const response = await fetch('/kv', { method: 'PUT', body: JSON.stringify(latest) });
     if (!response.ok) throw new Error('Save failed');

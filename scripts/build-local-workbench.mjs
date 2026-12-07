@@ -12,7 +12,7 @@ if (!scripts[2][2].includes(importLine) || !appLine.test(scripts[2][2])) throw n
 
 const module = scripts[2][2].replace(importLine, "import { LocalWorkbench } from './local-transport.js';")
   .replace(appLine, 'const app = new LocalWorkbench();');
-const html = page.slice(0, scripts[0].index) + '<script type="module" src="/ui/local-workbench.js"></script>\n</body>\n</html>\n';
+const html = page.slice(0, scripts[0].index) + '<script type="module" src="/ui/local-bootstrap.js"></script>\n</body>\n</html>\n';
 const js = scripts.slice(0, 2).map((script) => script[2]).join('\n;\n') + '\n;\n' + module + '\n';
 
 for (const [filename, content] of [['local-workbench.html', html], ['local-workbench.js', js]]) {

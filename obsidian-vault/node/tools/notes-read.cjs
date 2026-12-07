@@ -1,25 +1,71 @@
 // Read-only note tools: search, read, tag statistics and the link graph.
 
 const fsp = require('node:fs/promises');
+const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = require('node:fs').constants;
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
 const { makeError } = require('../lib/errors.cjs');
+const { parseFrontmatter } = require('../lib/frontmatter.cjs');
 const { extractNoteMetadata, selectNoteRange } = require('../lib/markdown.cjs');
-const { comparePaths, normalizeRelPath, resolveSafeVaultTarget } = require('../lib/paths.cjs');
+const { comparePaths, isPathInsideRoot, normalizeRelPath, resolveSafeVaultTarget, safeRealpath } = require('../lib/paths.cjs');
 const { bodyMatches, searchPageOffset } = require('../lib/search.cjs');
 const { readStrictUtf8File } = require('../lib/vault-files.cjs');
-const { scanVaultIndex } = require('../lib/vault-index.cjs');
+const { scanVaultIndex, getCachedVaultIndex } = require('../lib/vault-index.cjs');
 const { resolveVault, withObsidianCli, vaultRef } = require('../lib/vaults.cjs');
 
-async function loadNote(params) {
+const IMAGE_MIME = new Map(Object.entries({
+  '.png': 'image/png', '.apng': 'image/apng', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.bmp': 'image/bmp',
+  '.avif': 'image/avif', '.ico': 'image/x-icon',
+}));
+// Each response stays well under the host's 4 MiB JSON-RPC line limit.
+const IMAGE_CHUNK_BYTES = 768 * 1024;
+const MAX_IMAGE_BYTES = 24 * 1024 * 1024;
+
+function imageTarget(vault, relative) {
+  const requiredExt = path.posix.extname(relative);
+  if (!IMAGE_MIME.has(requiredExt.toLowerCase())) return null;
+  const target = resolveSafeVaultTarget(vault.path, relative, { requiredExt });
+  return target.exists ? target : null;
+}
+
+async function resolveImage(vault, note, reference, wiki, refreshIndex) {
+  if (typeof reference !== 'string' || !reference || reference.length > 4096 ||
+      /^[a-z][a-z\d+.-]*:|^\/\/|[\\\0]/i.test(reference)) {
+    throw makeError('INVALID_IMAGE_PATH', '图片必须是知识库内的相对路径。');
+  }
+  const fromFolder = path.posix.dirname(note.rel);
+  const noteRelative = path.posix.join(fromFolder, reference);
+  const vaultRelative = reference.replace(/^\//, '');
+  const candidates = reference.startsWith('/') ? [vaultRelative]
+    : reference.startsWith('./') || reference.startsWith('../') ? [noteRelative]
+      : wiki && reference.includes('/') ? [vaultRelative, noteRelative] : [noteRelative, vaultRelative];
+  for (const relative of new Set(candidates)) {
+    const found = imageTarget(vault, relative);
+    if (found) return found;
+  }
+  if (wiki && !reference.includes('/')) {
+    const index = await scanVaultIndex(vault.path, refreshIndex);
+    const name = reference.normalize('NFC').toLowerCase();
+    const matches = index.otherFiles.filter((file) => path.posix.basename(file.path).normalize('NFC').toLowerCase() === name);
+    if (matches.length > 1) throw makeError('AMBIGUOUS_IMAGE_PATH', '存在同名图片，请填写完整的库内路径。');
+    if (matches.length === 1 && !index.truncatedScan) {
+      const found = imageTarget(vault, matches[0].path);
+      if (found) return found;
+    }
+  }
+  throw makeError('IMAGE_NOT_FOUND', '未找到知识库图片。');
+}
+
+async function loadNote(params, deferMetadata = false) {
   const { vault } = resolveVault(params);
-  const idx = await scanVaultIndex(vault.path);
   const hasExplicitPath = typeof params.path === 'string' && params.path.trim() !== '';
   const hasTitle = typeof params.title === 'string' && params.title.trim() !== '';
   if (!hasExplicitPath && !hasTitle) {
     throw makeError('MISSING_NOTE_TARGET', '请提供要读取的笔记 path（精确相对路径）或 title（笔记标题 / 别名 / 双链名）。');
   }
+  const idx = hasExplicitPath && deferMetadata ? getCachedVaultIndex(vault.path) : await scanVaultIndex(vault.path);
 
   const blockLink = !hasExplicitPath
     ? /^\[\[([^#|\]]+)#\^([A-Za-z0-9-]+)(?:\|[^\]]*)?\]\]$/.exec(params.title.trim())
@@ -45,6 +91,8 @@ async function loadNote(params) {
   }
 
   const file = await readStrictUtf8File(targetInfo.abs);
+  const noteIdentity = { path: targetInfo.rel, title: path.basename(targetInfo.rel, '.md') };
+  if (!idx) return { vault, targetInfo, file, note: noteIdentity, metadataPending: true };
   const meta = extractNoteMetadata(file.text);
 
   const noteFolder = path.posix.dirname(targetInfo.rel) === '.' ? '' : path.posix.dirname(targetInfo.rel);
@@ -63,8 +111,7 @@ async function loadNote(params) {
   });
 
   const note = {
-    path: targetInfo.rel,
-    title: path.basename(targetInfo.rel, '.md'),
+    ...noteIdentity,
     tags: meta.tags,
     outlinks,
     backlinks,
@@ -218,14 +265,17 @@ const handlers = {
     };
   },
 
-  // The editor opens with the source and link metadata from the same file read.
+  // Explicit paths can open before the vault index is ready. A warm index still
+  // supplies link metadata in the same reply.
   async open_note_editor(params = {}) {
-    const { vault, targetInfo, file, meta, blockLink, note } = await loadNote(params);
+    const { vault, targetInfo, file, meta, blockLink, note, metadataPending } = await loadNote(params, params.deferMetadata === true);
+    const reply = metadataPending ? { note, metadataPending } : { note };
     if (blockLink) selectNoteRange(meta.body, { blockId: blockLink[2] });
     if (file.stat.size > MAX_EDIT_NOTE_BYTES) {
-      return { note, source: null, preview: limitNoteContent(meta.body, 25000).content };
+      const body = meta?.body ?? parseFrontmatter(file.text).body;
+      return { ...reply, source: null, preview: limitNoteContent(body, 25000).content };
     }
-    return { note, source: formatNoteSource(vault, targetInfo, file) };
+    return { ...reply, source: formatNoteSource(vault, targetInfo, file) };
   },
 
   // The full file text for the workbench editor, with the modification time that a later save must match.
@@ -243,6 +293,53 @@ const handlers = {
     }
     const file = await readStrictUtf8File(target.abs, MAX_EDIT_NOTE_BYTES);
     return formatNoteSource(vault, target, file);
+  },
+
+  async read_note_image(params = {}) {
+    const { vault } = resolveVault(params);
+    const note = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md', mustExist: true });
+    const offset = params.offset ?? 0;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset % IMAGE_CHUNK_BYTES !== 0) {
+      throw makeError('INVALID_IMAGE_OFFSET', '无效的图片读取位置。');
+    }
+    const target = await resolveImage(vault, note, params.reference, params.wiki === true, !offset && params.refresh === true);
+    const canonical = safeRealpath(target.abs);
+    if (!canonical || !isPathInsideRoot(vault.path, canonical)) {
+      throw makeError('INVALID_IMAGE_PATH', '图片路径已变更，请重试。');
+    }
+    const file = await fsp.open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const before = await file.stat();
+      const revision = crypto.createHash('sha256')
+        .update([target.rel, before.dev, before.ino, before.size, before.mtimeMs, before.ctimeMs].join('\0'))
+        .digest('hex');
+      if (!before.isFile() || !before.size || before.size > MAX_IMAGE_BYTES) {
+        throw makeError('INVALID_IMAGE_FILE', '图片为空或超过 24 MiB。');
+      }
+      if (offset >= before.size || (offset && params.revision !== revision) || safeRealpath(target.abs) !== canonical) {
+        throw makeError('IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
+      }
+      if (!offset && params.knownRevision === revision) return { unchanged: true };
+      const bytes = Buffer.alloc(Math.min(IMAGE_CHUNK_BYTES, before.size - offset));
+      let read = 0;
+      while (read < bytes.length) {
+        const { bytesRead } = await file.read(bytes, read, bytes.length - read, offset + read);
+        if (!bytesRead) break;
+        read += bytesRead;
+      }
+      const after = await file.stat();
+      if (read !== bytes.length || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs || before.size !== after.size) {
+        throw makeError('IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
+      }
+      return {
+        mime: IMAGE_MIME.get(path.posix.extname(target.rel).toLowerCase()),
+        data: bytes.toString('base64'),
+        revision,
+        nextOffset: offset + read < before.size ? offset + read : null,
+      };
+    } finally {
+      await file.close();
+    }
   },
 
   // Which notes [[wiki links]] written in a note point to, for the workbench editor.

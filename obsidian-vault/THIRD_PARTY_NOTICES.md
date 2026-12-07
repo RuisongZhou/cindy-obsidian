@@ -63,6 +63,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 | @codemirror/language | 6.13.1 | MIT |
 | @codemirror/merge | 6.13.0 | MIT |
 | @codemirror/state | 6.7.6 | MIT |
+| @codemirror/streamparser | 6.0.0 | MIT |
 | @codemirror/view | 6.44.2 | MIT |
 | @lezer/common | 1.5.7 | MIT |
 | @lezer/css | 1.3.9 | MIT |
@@ -103,7 +104,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-适用于：@codemirror/autocomplete、@codemirror/commands、@codemirror/lang-css、@codemirror/lang-html、@codemirror/lang-javascript、@codemirror/lang-markdown、@codemirror/language、@codemirror/state、@codemirror/view
+适用于：@codemirror/autocomplete、@codemirror/commands、@codemirror/lang-css、@codemirror/lang-html、@codemirror/lang-javascript、@codemirror/lang-markdown、@codemirror/language、@codemirror/state、@codemirror/streamparser、@codemirror/view
 
 ```text
 MIT License

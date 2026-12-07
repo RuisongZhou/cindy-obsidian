@@ -74,7 +74,6 @@ function serializeWrite(operation) {
 
 const companionCache = new Map();
 let companionLookupDenied = false;
-let openFilePending = false;
 
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
@@ -112,6 +111,16 @@ async function companionForSession(sessionId) {
   companionCache.set(sessionId, { at: Date.now(), value });
   if (companionCache.size > 200) companionCache.delete(companionCache.keys().next().value);
   return value;
+}
+
+// Who is making an edit, for the change log: the partner whose conversation it is, or Cindy. Only calls
+// the host minted a session for count: the workbench's own saves are the reader's, and nothing the model
+// writes into the arguments can claim to be somebody else.
+async function changeActor(sessionContext, msg) {
+  const session = sessionContext?.session_id;
+  if (msg?.localWorkbench === true || typeof session !== 'string' || !session) return null;
+  const partner = await companionForSession(session);
+  return partner ? { kind: 'partner', id: partner.id, name: partner.name } : { kind: 'agent' };
 }
 
 async function companionContext(sessionId, settings) {
@@ -249,7 +258,7 @@ const clip = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' 
 async function callWorker(method, params, callId, timeoutMs = 45000) {
   const action = params?.action;
   const mutates = method === 'write_note' || method === 'save_note_source' || method === 'delete_note' || method === 'resolve_confirmation' ||
-    method === 'capture_note' || method === 'import_markdown_file' ||
+    method === 'capture_note' ||
     (method === 'replace_in_note' && !params?.dryRun) ||
     (method === 'manage_tags' && params?.operation !== 'list') ||
     (method === 'daily_note' && Boolean(action) && action !== 'read') ||
@@ -382,49 +391,55 @@ const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) =>
 // Chat cards are plain HTML and CSS in a ~460px column: no script, svg or !important. Colors that carry
 // meaning (risk, outcome) are fixed so they read in light and dark; surfaces follow the host theme.
 const CARD_TONES = {
-  danger: { accent: '#d64545', tint: 'rgba(214,69,69,0.13)' },
-  warning: { accent: '#d9822b', tint: 'rgba(217,130,43,0.14)' },
-  success: { accent: '#2f9e6b', tint: 'rgba(47,158,107,0.14)' },
-  neutral: { accent: '#8a8a85', tint: 'rgba(138,138,133,0.16)' },
+  danger: { accent: '#dc3f45', tint: 'rgba(220,63,69,0.12)', ring: 'rgba(220,63,69,0.28)' },
+  warning: { accent: '#d97706', tint: 'rgba(217,119,6,0.13)', ring: 'rgba(217,119,6,0.28)' },
+  success: { accent: '#22a06b', tint: 'rgba(34,160,107,0.13)', ring: 'rgba(34,160,107,0.28)' },
+  neutral: { accent: '#8a8a93', tint: 'rgba(138,138,147,0.14)', ring: 'rgba(138,138,147,0.26)' },
 };
-const CARD_BORDER = '1px solid var(--border-default,#e4e4e0)';
-const CARD_INSET = 'background:rgba(127,127,127,0.08);border:' + CARD_BORDER + ';border-radius:10px;';
-const CARD_MUTED = 'color:var(--text-secondary,#77776f);font-size:12px;line-height:1.5;';
-const CARD_MONO = 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;';
-const CARD_BUTTON = 'flex:1 1 120px;min-height:36px;padding:8px 16px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;';
+const CARD_BORDER = '1px solid var(--border-default,rgba(127,127,127,0.22))';
+const CARD_HAIRLINE = '1px solid var(--border-default,rgba(127,127,127,0.14))';
+const CARD_INSET = 'background:rgba(127,127,127,0.06);border:' + CARD_BORDER + ';border-radius:9px;';
+const CARD_MUTED = 'color:var(--text-secondary,#71717a);font-size:12px;line-height:1.5;';
+const CARD_MONO = 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;';
+const CARD_BUTTON = 'flex:1 1 120px;min-height:34px;padding:7px 14px;border-radius:8px;font-size:12.5px;font-weight:600;letter-spacing:-0.005em;cursor:pointer;';
 
-const cardDot = (accent, size = 8) => '<span style="display:inline-block;flex:none;width:' + size + 'px;height:' + size +
-  'px;border-radius:50%;background:' + accent + ';"></span>';
+const cardDot = (tone, size = 7) => '<span style="display:inline-block;flex:none;width:' + size + 'px;height:' + size +
+  'px;border-radius:50%;background:' + tone.accent + ';box-shadow:0 0 0 3px ' + tone.tint + ';"></span>';
 
 // Cindy ticks the card's header as soon as the tool call returns, before anything has run, so a card
 // that is still waiting says so ahead of everything else.
-const CARD_PENDING_BADGE = '<div style="display:inline-flex;align-items:center;gap:7px;margin-bottom:10px;padding:3px 11px 3px 9px;' +
-  'border-radius:999px;background:' + CARD_TONES.warning.tint + ';color:' + CARD_TONES.warning.accent + ';font-size:12px;font-weight:700;">' +
-  cardDot(CARD_TONES.warning.accent, 7) + '<span>待确认 · 尚未执行</span></div>';
+const CARD_PENDING_BADGE = '<div style="display:inline-flex;align-items:center;gap:7px;margin-bottom:10px;padding:3px 10px 3px 8px;' +
+  'border-radius:999px;border:1px solid ' + CARD_TONES.warning.ring + ';background:' + CARD_TONES.warning.tint +
+  ';color:' + CARD_TONES.warning.accent + ';font-size:11.5px;font-weight:600;letter-spacing:0.01em;">' +
+  cardDot(CARD_TONES.warning, 6) + '<span>待确认 · 尚未执行</span></div>';
 
 function cardShell(title, rows, { tone = 'neutral', lead = '', dot = false } = {}) {
-  const { accent } = CARD_TONES[tone];
-  return '<div style="overflow:hidden;border:' + CARD_BORDER + ';border-radius:14px;font-size:13px;line-height:1.55;' +
-    'color:var(--text-primary,#1a1a1a);overflow-wrap:anywhere;">' +
-    '<div style="height:4px;background:' + accent + ';"></div>' +
-    '<div style="padding:14px 16px 16px;">' + lead +
-    '<div style="display:flex;align-items:center;gap:8px;font-size:16px;font-weight:700;line-height:1.35;">' +
-    (dot ? cardDot(accent, 10) : '') + '<span>' + escapeHtml(title) + '</span></div>' + rows + '</div></div>';
+  const palette = CARD_TONES[tone];
+  return '<div style="overflow:hidden;border:' + CARD_BORDER + ';border-radius:13px;' +
+    'background:var(--surface,transparent);box-shadow:0 2px 8px rgba(0,0,0,0.06);' +
+    'font-size:13px;line-height:1.55;color:var(--text-primary,#18181b);overflow-wrap:anywhere;">' +
+    '<div style="height:2.5px;background:linear-gradient(90deg,' + palette.accent + ',' + palette.ring + ');"></div>' +
+    '<div style="padding:14px 16px 15px;">' + lead +
+    '<div style="display:flex;align-items:center;gap:9px;font-size:15px;font-weight:700;letter-spacing:-0.015em;line-height:1.35;">' +
+    (dot ? cardDot(palette, 8) : '') + '<span>' + escapeHtml(title) + '</span></div>' + rows + '</div></div>';
 }
 
-function cardRow(label, valueHtml) {
-  return '<div style="display:flex;align-items:baseline;gap:10px;margin-top:4px;">' +
-    '<span style="flex:none;width:44px;' + CARD_MUTED + '">' + label + '</span>' + valueHtml + '</div>';
+function cardRow(label, valueHtml, divider = false) {
+  return '<div style="display:flex;align-items:baseline;gap:10px;' +
+    (divider ? 'margin-top:7px;padding-top:7px;border-top:' + CARD_HAIRLINE + ';' : '') + '">' +
+    '<span style="flex:none;width:44px;font-size:11.5px;font-weight:500;color:var(--text-secondary,#71717a);">' + label + '</span>' +
+    valueHtml + '</div>';
 }
 
 function cardTarget(vaultName, filePath) {
-  return '<div style="margin-top:12px;padding:9px 12px;' + CARD_INSET + '">' +
-    cardRow('知识库', '<span style="min-width:0;font-weight:600;">' + escapeHtml(vaultName) + '</span>').replace('margin-top:4px;', 'margin-top:0;') +
-    cardRow('文件', '<code style="flex:1;min-width:0;max-height:54px;overflow:auto;word-break:break-all;' + CARD_MONO + '">' +
-      escapeHtml(filePath) + '</code>') + '</div>';
+  return '<div style="margin-top:11px;padding:9px 11px;' + CARD_INSET + '">' +
+    cardRow('知识库', '<span style="min-width:0;font-size:12.5px;font-weight:600;">' + escapeHtml(vaultName) + '</span>') +
+    cardRow('文件', '<code style="flex:1;min-width:0;max-height:54px;overflow:auto;word-break:break-all;line-height:1.5;' + CARD_MONO + '">' +
+      escapeHtml(filePath) + '</code>', true) + '</div>';
 }
 
-const cardChip = (text) => '<span style="padding:3px 10px;border-radius:999px;' + CARD_INSET + 'font-size:12px;font-weight:600;">' +
+const cardChip = (text) => '<span style="padding:2px 9px;border-radius:999px;border:1px solid rgba(139,92,246,0.28);' +
+  'background:rgba(139,92,246,0.11);color:var(--text-primary,#18181b);font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums;">' +
   escapeHtml(text) + '</span>';
 
 function confirmationCard(request) {
@@ -433,15 +448,15 @@ function confirmationCard(request) {
   let detail = '';
   if (request.tool === 'write_note') {
     // A fixed-height box that scrolls, so a long excerpt never stretches the card.
-    detail = '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:12px;">' +
-      '<span style="font-weight:600;">新内容 · ' + escapeHtml(preview.chars) + ' 字</span>' +
-      '<span style="' + CARD_MUTED + '">' + (preview.excerpt ? '开头预览' : '空白') + '</span></div>' +
+    detail = '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:11px;">' +
+      '<span style="font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;">新内容 · ' + escapeHtml(preview.chars) + ' 字</span>' +
+      '<span style="' + CARD_MUTED + 'font-size:11.5px;">' + (preview.excerpt ? '开头预览' : '空白') + '</span></div>' +
       (preview.excerpt ? '<pre style="margin:6px 0 0;padding:8px 10px;max-height:108px;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
         CARD_INSET + CARD_MONO + 'line-height:1.55;">' +
         escapeHtml(preview.excerpt) + (preview.chars > preview.excerpt.length ? '…' : '') + '</pre>' : '');
   } else if (request.tool === 'canvas_ops') {
-    detail = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:12px;">' +
-      '<span style="' + CARD_MUTED + '">新白板</span>' +
+    detail = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:11px;">' +
+      '<span style="' + CARD_MUTED + 'font-size:11.5px;">新白板</span>' +
       cardChip(preview.nodes + ' 个节点') + cardChip(preview.edges + ' 条连线') + '</div>';
   }
   const button = (verb, label, style) => '<button data-ghost-action="obs:' + verb + ':' + escapeHtml(request.confirmationId) +
@@ -449,12 +464,12 @@ function confirmationCard(request) {
     ' style="' + CARD_BUTTON + style + '">' + escapeHtml(label) + '</button>';
   const { accent } = CARD_TONES.danger;
   return cardShell(kind.title,
-    '<div style="margin-top:2px;' + CARD_MUTED + '">' + escapeHtml(kind.effect) + '</div>' +
+    '<div style="margin-top:3px;' + CARD_MUTED + '">' + escapeHtml(kind.effect) + '</div>' +
     cardTarget(request.vault.name, request.path) + detail +
-    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;">' +
-    button('ok', kind.button, 'border:1px solid ' + accent + ';background:' + accent + ';color:#fff;') +
-    button('no', '取消', 'border:' + CARD_BORDER + ';background:transparent;color:var(--text-primary,#1a1a1a);') + '</div>' +
-    '<div style="margin-top:10px;' + CARD_MUTED + '">10 分钟内有效 · 在「' + escapeHtml(request.executionHost) + '」上执行</div>',
+    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:13px;">' +
+    button('ok', kind.button, 'border:1px solid ' + accent + ';background:' + accent + ';color:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.14);') +
+    button('no', '取消', 'border:' + CARD_BORDER + ';background:transparent;color:var(--text-primary,#18181b);') + '</div>' +
+    '<div style="margin-top:11px;padding-top:9px;border-top:' + CARD_HAIRLINE + ';' + CARD_MUTED + 'font-size:11.5px;font-variant-numeric:tabular-nums;">10 分钟内有效 · 在「' + escapeHtml(request.executionHost) + '」上执行</div>',
     { tone: 'warning', lead: CARD_PENDING_BADGE });
 }
 
@@ -472,7 +487,7 @@ function outcomeCard(outcome) {
   };
   const [tone, title, detail] = views[outcome.state] || views.unconfirmed;
   return cardShell(title, (outcome.path ? cardTarget(outcome.vaultName, outcome.path) : '') +
-    (detail ? '<div style="margin-top:10px;max-height:72px;overflow:auto;' + CARD_MUTED + '">' + escapeHtml(detail) + '</div>' : ''),
+    (detail ? '<div style="margin-top:9px;max-height:72px;overflow:auto;' + CARD_MUTED + '">' + escapeHtml(detail) + '</div>' : ''),
   { tone, dot: true });
 }
 
@@ -549,26 +564,6 @@ async function handleCardAction(msg) {
   }
 }
 
-const CONFIRM_BUTTON_MAX = 12;
-const CONFIRM_RETRY_CODES = new Set(['BUSY', 'RATE_LIMITED', 'UNAVAILABLE']);
-
-// Host limits: body ≤300 and buttons ≤12 characters, one dialog at a time, 3 s between requests.
-// A dialog that could not be shown is asked once more after the interval.
-async function confirmWithRetry(spec) {
-  const request = {
-    ...spec,
-    body: clip(spec.body, 300),
-    ...(spec.confirmText ? { confirmText: clip(spec.confirmText, CONFIRM_BUTTON_MAX) } : {}),
-    ...(spec.cancelText ? { cancelText: clip(spec.cancelText, CONFIRM_BUTTON_MAX) } : {}),
-  };
-  let answer = await cindy.confirm(request).catch(() => null);
-  if (!answer?.ok && (!answer || CONFIRM_RETRY_CODES.has(answer.errorCode))) {
-    await new Promise((resolve) => setTimeout(resolve, 3200));
-    answer = await cindy.confirm(request).catch(() => null);
-  }
-  return answer;
-}
-
 async function registerVault(callId, picked, reply = sendSuccess) {
   const latest = await getSettings(true);
   const prevList = Array.isArray(latest.custom_vaults)
@@ -588,114 +583,6 @@ async function registerVault(callId, picked, reply = sendSuccess) {
   await reply(callId, '已添加并切换默认知识库为：' + (picked.name || picked.path), data);
 }
 
-async function openWithDefaultApp(file) {
-  try {
-    const res = await cindy.node.request({ method: 'open_with_default_app', params: { file }, timeoutMs: 10000 });
-    return Boolean(res?.ok);
-  } catch {
-    return false;
-  }
-}
-
-async function askToImportMarkdown(file, info, settings) {
-  const listed = (await listCompanions()).companions;
-  // Without partner folders the dialog still offers the inbox.
-  const companions = listed.length
-    ? await resolveCompanionFolders(listed, settings).then((data) => data.companions, () => [])
-    : [];
-  const folderOptions = [{ value: info.inboxFolder, label: '收件箱 · ' + info.inboxFolder }];
-  for (const companion of companions) {
-    if (companion.folder && !folderOptions.some((option) => option.value === companion.folder)) {
-      folderOptions.push({ value: companion.folder, label: clip((companion.name || '伙伴') + ' · ' + companion.folder, 120) });
-    }
-    if (folderOptions.length >= 50) break;
-  }
-  const fields = [];
-  if (info.vaults.length > 1) {
-    fields.push({ type: 'select', key: 'vault', label: '知识库', required: true,
-      options: info.vaults.slice(0, 50).map((vault) => ({ value: vault.id, label: clip(vault.name, 120) })) });
-  }
-  fields.push(
-    { type: 'select', key: 'folder', label: '保存到', required: true, options: folderOptions },
-    { type: 'text', key: 'customFolder', label: '其他目录', placeholder: '可选，例如 项目/调研', maxLength: 240 },
-    { type: 'text', key: 'name', label: '笔记名称', required: true, maxLength: 120 },
-  );
-  const answer = await cindy.form({
-    title: '添加到 Obsidian',
-    description: clip('把「' + info.name + '」复制一份到 Obsidian 知识库，原文件保持不变。', 300),
-    fields,
-    values: { vault: info.defaultVault || info.vaults[0].id, folder: info.inboxFolder, customFolder: '', name: info.stem },
-    submitText: '添加到 Obsidian',
-    cancelText: '取消',
-    action: { id: 'open', text: '用默认应用打开' },
-  }).catch(() => null);
-
-  // The open was already claimed, so any failure to ask falls back to the usual default-app open.
-  if (!answer?.ok || (answer.outcome === 'action' && answer.action === 'open')) {
-    await openWithDefaultApp(file);
-    return;
-  }
-  if (answer.outcome !== 'submit') return;
-
-  const values = answer.values || {};
-  const vaultId = typeof values.vault === 'string' && values.vault ? values.vault : (info.defaultVault || info.vaults[0].id);
-  const folder = (typeof values.customFolder === 'string' && values.customFolder.trim()) ||
-    (typeof values.folder === 'string' && values.folder) || info.inboxFolder;
-  const res = await callWorker('import_markdown_file', {
-    file, vault: vaultId, folder, name: typeof values.name === 'string' ? values.name : info.stem, idempotencyKey: newRequestKey(),
-  }).catch((err) => ({ ok: false, message: err?.message }));
-
-  if (res.ok) {
-    const saved = res.result;
-    const shown = await confirmWithRetry({
-      body: '已添加到知识库「' + saved.vault.name + '」：' + saved.path,
-      confirmText: '打开笔记',
-      cancelText: '完成',
-    });
-    if (shown?.ok && shown.confirmed) await callWorker('open_in_obsidian', { vault: saved.vault.id, path: saved.path }).catch(() => {});
-    return;
-  }
-  const failure = await confirmWithRetry({
-    body: '没有添加到 Obsidian：' + extractWorkerError(res, '保存失败。').msg,
-    confirmText: '用默认应用打开',
-    cancelText: '关闭',
-  });
-  if (failure?.ok && failure.confirmed) await openWithDefaultApp(file);
-}
-
-// Cindy hands over a local .md file the user is opening with the default app.
-async function handleOpenFile(msg) {
-  const requestId = msg.requestId;
-  const file = msg.data?.path;
-  const reply = (ok) => cindy.send({ type: 'file-open-result', requestId, ok });
-  let settings;
-  let info;
-  try {
-    settings = await getSettings(true);
-    if (settings.md_open_prompt === false || typeof cindy.form !== 'function' || openFilePending || typeof file !== 'string') {
-      await reply(false);
-      return;
-    }
-    const res = await cindy.node.request({ method: 'inspect_markdown_file', params: { file, settings }, timeoutMs: 8000 });
-    // Notes already in a vault and setups without a vault keep the usual open.
-    if (!res?.ok || res.result.insideVault || !res.result.vaults.length) {
-      await reply(false);
-      return;
-    }
-    info = res.result;
-  } catch {
-    await reply(false);
-    return;
-  }
-  openFilePending = true;
-  try {
-    await reply(true);
-    await askToImportMarkdown(file, info, settings);
-  } finally {
-    openFilePending = false;
-  }
-}
-
 async function handleHostMessage(msg, send) {
   const replySuccess = (id, summary, data) => sendSuccess(id, summary, data, send);
   const replyError = (id, message, code, writeNotCommitted) => sendToolError(id, message, code, writeNotCommitted, send);
@@ -703,15 +590,10 @@ async function handleHostMessage(msg, send) {
     await handleCardAction(msg).catch(() => {});
     return;
   }
-  if (msg?.type === 'event' && msg.name === 'open-file') {
-    // The dialog can stay open for minutes; do not hold up other host messages.
-    void handleOpenFile(msg).catch(() => {});
-    return;
-  }
   if (!msg || msg.type !== 'tool-call') return;
   const { tool, callId } = msg;
   // session_context is minted by the host for Agent calls; _companion is only set below.
-  const { session_context: sessionContext, _companion: _ignored, ...args } = isPlainObject(msg.args) ? msg.args : {};
+  const { session_context: sessionContext, _companion: _ignored, _actor: _ignoredActor, ...args } = isPlainObject(msg.args) ? msg.args : {};
 
   try {
     if (tool === 'companion_folders') {
@@ -1028,7 +910,7 @@ async function handleHostMessage(msg, send) {
       let boundPath = args.path;
 
       if (mode === 'overwrite') {
-        const confirmation = await askForConfirmation(callId, 'write_note', { ...args, mode });
+        const confirmation = await askForConfirmation(callId, 'write_note', { ...args, mode, _actor: await changeActor(sessionContext, msg) });
         if (confirmation.asked) return;
         boundVaultId = confirmation.vault;
         boundPath = confirmation.path;
@@ -1042,6 +924,7 @@ async function handleHostMessage(msg, send) {
           vault: boundVaultId,
           path: boundPath,
           ...(companion ? { _companion: companion } : {}),
+          _actor: await changeActor(sessionContext, msg),
         },
         callId
       );
@@ -1097,6 +980,7 @@ async function handleHostMessage(msg, send) {
       'read_note',
       'open_note_editor',
       'read_note_source',
+      'read_note_image',
       'resolve_links',
       'save_note_source',
       'replace_in_note',
@@ -1106,12 +990,17 @@ async function handleHostMessage(msg, send) {
       'confirmation_status',
       'graph_links',
       'open_in_obsidian',
+      'read_note_changes',
+      'list_unseen_changes',
+      'mark_changes_seen',
     ]);
 
     if (directMethods.has(tool)) {
       const params = tool === 'vault_status'
         ? { ...args, _workbench: msg.localWorkbench === true, _companion: await companionContext(sessionContext?.session_id) }
-        : args;
+        : ['replace_in_note', 'manage_tags', 'daily_note'].includes(tool)
+          ? { ...args, _actor: await changeActor(sessionContext, msg) }
+          : args;
       const res = await callWorker(tool, params, callId);
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '执行 Obsidian 工具失败。');
@@ -1137,10 +1026,10 @@ cindy.onHostMessage((message) => handleHostMessage(message));
 // options that require task authorization are never accepted on this channel.
 const localWorkbenchTools = new Set([
   'vault_status', 'list_files', 'search_notes', 'read_note', 'open_note_editor',
-  'read_note_source', 'resolve_links', 'save_note_source', 'write_note', 'write_receipt',
+  'read_note_source', 'read_note_image', 'resolve_links', 'save_note_source', 'write_note', 'write_receipt',
   'daily_note', 'open_in_obsidian', 'pick_vault_dir', 'add_vault_path', 'set_vault_write_policy',
   'companion_folders', 'set_companion_folder', 'list_chat_companions', 'ask_companion',
-  'companion_reply', 'open_companion',
+  'companion_reply', 'open_companion', 'read_note_changes', 'list_unseen_changes', 'mark_changes_seen',
 ]);
 try {
   const channel = new BroadcastChannel('obsidian-local-workbench-v1');
@@ -1158,7 +1047,7 @@ try {
       reject();
       return;
     }
-    const { session_context, sessionId, _companion, _workbench, ...args } = data.args;
+    const { session_context, sessionId, _companion, _workbench, _actor, ...args } = data.args;
     if ((tool === 'write_note' && (args.mode !== 'create' || args.content !== '')) ||
         (tool === 'daily_note' && !['read', 'append', 'add-task'].includes(args.action))) {
       reject();

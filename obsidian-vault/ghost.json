@@ -16,14 +16,12 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.1.7",
-  "releaseNotes": "新增本机工作台：目录和笔记经同源通道读取，首屏一次拿到知识库状态和根目录。现有 Obsidian 知识库入口继续用于任务和远程页面。统一了对话确认卡、工作台卡片和设置页的样式，状态和目标文件一目了然。",
+  "version": "1.1.12",
+  "releaseNotes": "可编辑笔记的正文及表格图片新增右下角缩放手柄。悬停即可拖动，松手后将显示宽度保存到 Markdown，设定宽度的图片居中显示。表格随面板宽度自动换行，列数过多时可横向滚动。AI 修改已打开的笔记后，工作台会刷新表格及本地图片预览。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
   "card": {},
-  "confirm": true,
-  "form": true,
   "pick": true,
   "sessionContext": true,
   "agent": {
@@ -31,18 +29,13 @@
     "targets": true,
     "companions": true
   },
-  "fileOpener": {
-    "extensions": [
-      ".md",
-      ".markdown"
-    ]
-  },
   "mainView": {
-    "title": "Obsidian 本机工作台",
-    "icon": "folder",
+    "title": "Obsidian 知识库",
+    "icon": "database",
     "html": "ui/local-workbench.html",
     "open": "sidebar",
-    "side": "right"
+    "side": "right",
+    "multiple": true
   },
   "settingsHtml": "settings.html",
   "node": {
@@ -751,9 +744,58 @@
             "type": "string",
             "description": "笔记标题、别名或双链名。"
           },
+          "deferMetadata": {
+            "type": "boolean",
+            "description": "按路径打开且索引未就绪时，先返回正文，链接信息另行读取。"
+          },
           "vault": {
             "type": "string",
             "description": "可选：已登记知识库的 ID、名称或路径。"
+          }
+        }
+      }
+    },
+    {
+      "name": "read_note_image",
+      "description": "仅供工作台调用：按笔记路径解析并分段读取知识库内的图片附件。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "vault",
+          "path",
+          "reference"
+        ],
+        "properties": {
+          "vault": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "wiki": {
+            "type": "boolean"
+          },
+          "refresh": {
+            "type": "boolean"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "knownRevision": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "已显示的图片版本。首次分段读取时版本一致则只返回 unchanged。"
           }
         }
       }
@@ -1117,6 +1159,70 @@
           }
         }
       }
+    },
+    {
+      "name": "read_note_changes",
+      "description": "仅供工作台调用：读取 Cindy 或伙伴对一篇笔记做过、用户还没看过的修改（谁改的、什么时候），以及修改之前的原文，用来在编辑器里标出改了什么。模型不需要调用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "笔记的库内相对路径（.md）。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          },
+          "withBaseline": {
+            "type": "boolean",
+            "description": "可选：是否一并返回修改之前的原文，默认返回。只想知道是谁改的时传 false。"
+          }
+        }
+      }
+    },
+    {
+      "name": "list_unseen_changes",
+      "description": "仅供工作台调用：列出有 Cindy 或伙伴的修改、用户还没看过的笔记，用来在目录里加标记。模型不需要调用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          }
+        }
+      }
+    },
+    {
+      "name": "mark_changes_seen",
+      "description": "仅供工作台调用：标记用户已经看过一篇笔记里 Cindy 或伙伴的修改。模型不需要调用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "笔记的库内相对路径（.md）。"
+          },
+          "upTo": {
+            "type": "string",
+            "description": "可选：页面已知的最新修改记录编号（read_note_changes 返回的 latestId）。之后新增的修改不会被标为已看。"
+          },
+          "vault": {
+            "type": "string",
+            "description": "可选：已登记知识库的 ID、名称或路径。"
+          }
+        }
+      }
     }
   ],
   "mcpApps": {
@@ -1239,6 +1345,11 @@
             "app"
           ]
         },
+        "read_note_image": {
+          "visibility": [
+            "app"
+          ]
+        },
         "resolve_links": {
           "visibility": [
             "app"
@@ -1293,17 +1404,26 @@
           "visibility": [
             "app"
           ]
+        },
+        "read_note_changes": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "list_unseen_changes": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "mark_changes_seen": {
+          "visibility": [
+            "app"
+          ]
         }
       }
     },
     "host": {
       "views": [
-        {
-          "id": "vault-board",
-          "title": "Obsidian 知识库",
-          "resourceUri": "ui://obsidian-vault/workbench",
-          "scope": "global"
-        },
         {
           "id": "task-capture",
           "title": "Obsidian 笔记助手",
@@ -1318,13 +1438,6 @@
         }
       ],
       "contributions": [
-        {
-          "id": "sidebar-nav",
-          "title": "Obsidian 知识库",
-          "position": "sidebar.navigation",
-          "view": "vault-board",
-          "icon": "database"
-        },
         {
           "id": "at-note-completion",
           "title": "引用 Obsidian 笔记",
@@ -1352,13 +1465,6 @@
           "arguments": {
             "mode": "capture"
           }
-        }
-      ],
-      "commands": [
-        {
-          "id": "open-obsidian-board",
-          "title": "打开 Obsidian 知识库工作台",
-          "view": "vault-board"
         }
       ],
       "capabilities": [
@@ -1391,13 +1497,6 @@
           "maxLength": 120
         },
         {
-          "id": "md_open_prompt",
-          "title": "打开 .md 文件时询问是否添加到 Obsidian",
-          "description": "在 Cindy 中用默认应用打开不在知识库里的 Markdown 文件时，先询问是添加到 Obsidian 还是照常打开。",
-          "type": "boolean",
-          "default": true
-        },
-        {
           "id": "daily_folder",
           "title": "日记目录覆盖",
           "description": "留空则自动读取当前 Vault 内 .obsidian/daily-notes.json 的日记目录配置。",
@@ -1419,6 +1518,73 @@
             {
               "label": "仅相对路径",
               "value": "path"
+            }
+          ]
+        },
+        {
+          "id": "font_size",
+          "title": "工作台字体大小",
+          "description": "控制 Obsidian 工作台列表、日记与笔记正文的字号档位（紧凑 / 标准 / 偏大 / 特大）。",
+          "type": "string",
+          "default": "default",
+          "options": [
+            {
+              "label": "紧凑 (13.5px)",
+              "value": "compact"
+            },
+            {
+              "label": "标准 (15px)",
+              "value": "default"
+            },
+            {
+              "label": "偏大 (16.5px)",
+              "value": "large"
+            },
+            {
+              "label": "特大 (18px)",
+              "value": "xlarge"
+            }
+          ]
+        },
+        {
+          "id": "font_weight",
+          "title": "全局正文字重",
+          "description": "控制笔记正文、日记与预览的字重，深色模式下默认使用中等字重以提升清晰度。",
+          "type": "string",
+          "default": "medium",
+          "options": [
+            {
+              "label": "标准 (400)",
+              "value": "normal"
+            },
+            {
+              "label": "中等 (500)",
+              "value": "medium"
+            },
+            {
+              "label": "偏粗 (600)",
+              "value": "semibold"
+            }
+          ]
+        },
+        {
+          "id": "line_height",
+          "title": "全局正文行距",
+          "description": "控制笔记正文、日记与回复预览的行高节奏。",
+          "type": "string",
+          "default": "default",
+          "options": [
+            {
+              "label": "紧凑 (1.55)",
+              "value": "compact"
+            },
+            {
+              "label": "标准 (1.75)",
+              "value": "default"
+            },
+            {
+              "label": "宽松 (1.95)",
+              "value": "relaxed"
             }
           ]
         }

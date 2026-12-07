@@ -4,62 +4,286 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-  :root { color-scheme: light dark; --fg: var(--text-primary, CanvasText); --bg: var(--surface, Canvas); --line: var(--border-default, color-mix(in srgb, CanvasText 18%, transparent)); --muted: color-mix(in srgb, var(--fg) 60%, transparent); --ok: #2f9e6b; --danger: #d64545; }
-  * { box-sizing: border-box; }
-  body { margin: 0; padding: 12px; font: 13px/1.55 system-ui, sans-serif; color: var(--fg); }
-  /* Same card shape as the workbench and the chat cards. */
-  #preferences { overflow: hidden; border: 1px solid var(--line); border-radius: 14px; }
-  #preferences::before { content: ''; display: block; height: 4px; background: var(--line); }
-  fieldset { border: 0; margin: 0; padding: 16px 16px 4px; min-width: 0; }
-  .field { display: block; margin-bottom: 14px; }
-  label { display: block; font-weight: 600; margin-bottom: 5px; }
-  .hint { margin: 5px 0 0; font-size: 12px; color: var(--muted); }
+  :root {
+    --fg-fallback: #ececef;
+    --fg: var(--color-text-primary, var(--text-primary, var(--fg-fallback)));
+    --fg-secondary: var(--color-text-secondary, var(--text-secondary, color-mix(in srgb, var(--fg) 68%, transparent)));
+    --muted: var(--color-text-tertiary, var(--text-muted, color-mix(in srgb, var(--fg) 52%, transparent)));
+    --fg-faint: color-mix(in srgb, var(--fg) 34%, transparent);
+    --bg-solid: #18181b;
+    --on-primary: #141417;
+    --bg: var(--color-background-primary, var(--surface, var(--bg-solid)));
+    --bg2: var(--color-background-secondary, var(--surface-secondary, color-mix(in srgb, var(--fg) 4.5%, var(--bg))));
+    --line: var(--color-border-primary, var(--border-default, color-mix(in srgb, var(--fg) 11%, transparent)));
+    --line-strong: color-mix(in srgb, var(--fg) 18%, transparent);
+    --hover: color-mix(in srgb, var(--fg) 5.5%, transparent);
+    --brand: #9b87f5;
+    --accent: var(--color-ring-primary, var(--accent-color, var(--brand)));
+    --brand-tint: color-mix(in srgb, var(--brand) 13%, transparent);
+    --brand-border: color-mix(in srgb, var(--brand) 28%, transparent);
+    --accent-tint: color-mix(in srgb, var(--accent) 14%, transparent);
+    --ok: #22a06b;
+    --ok-tint: color-mix(in srgb, var(--ok) 13%, transparent);
+    --danger: #dc3f45;
+    --danger-tint: color-mix(in srgb, var(--danger) 13%, transparent);
+    --r-sm: 7px;
+    --r-md: 10px;
+    --r-lg: 13px;
+    --r-pill: 999px;
+    --shadow-xs: 0 1px 2px color-mix(in srgb, #000 10%, transparent);
+    --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', system-ui, sans-serif);
+    --font-code: var(--font-mono, ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace);
+    --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  [data-theme="light"] {
+    --fg-fallback: #18181b;
+    --bg-solid: #ffffff;
+    --on-primary: #ffffff;
+    --brand: #7c3aed;
+    --brand-tint: color-mix(in srgb, var(--brand) 9.5%, transparent);
+    --brand-border: color-mix(in srgb, var(--brand) 22%, transparent);
+    --ok: #1b8759;
+    --danger: #cc3138;
+  }
+
+  * { box-sizing: border-box; min-width: 0; }
+  html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+  body {
+    margin: 0;
+    padding: 12px;
+    font: 13px/1.5 var(--font-ui);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    color: var(--fg);
+    background: transparent;
+  }
+
+  /* Cindy uniform scrollbar */
+  *::-webkit-scrollbar { width: 12px; height: 12px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: transparent; border: 3px solid transparent; background-clip: content-box; border-radius: 6px; }
+  .is-scrolling::-webkit-scrollbar-thumb,
+  .is-scrolling *::-webkit-scrollbar-thumb {
+    background: var(--msg-scrollbar, color-mix(in srgb, var(--fg) 22%, transparent));
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  .is-scrolling::-webkit-scrollbar-thumb:hover,
+  .is-scrolling *::-webkit-scrollbar-thumb:hover {
+    background: var(--msg-scrollbar-hover, color-mix(in srgb, var(--fg) 38%, transparent));
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+
+  #preferences {
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--bg);
+    box-shadow: var(--shadow-xs);
+  }
+  #preferences::before {
+    content: '';
+    display: block;
+    height: 2.5px;
+    background: linear-gradient(90deg, var(--brand), color-mix(in srgb, var(--brand) 28%, transparent));
+  }
+
+  fieldset { border: 0; margin: 0; padding: 16px 16px 6px; min-width: 0; }
+  fieldset:disabled { opacity: 0.6; }
+
+  .group-label {
+    margin: 0 0 11px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .group + .group {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+
+  .field { display: block; margin-bottom: 13px; }
+  .field:last-child { margin-bottom: 6px; }
+  label {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    color: var(--fg);
+    margin-bottom: 5px;
+  }
+  .hint {
+    margin: 5px 0 0;
+    font-size: 11.5px;
+    line-height: 1.48;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
   input, select, button {
     padding: 7px 10px;
-    border-radius: 9px;
+    border-radius: var(--r-sm);
     border: 1px solid var(--line);
-    background: transparent;
+    background: var(--bg2);
     color: inherit;
     font: inherit;
+    transition: border-color 120ms var(--ease), box-shadow 120ms var(--ease), background 120ms var(--ease), transform 80ms var(--ease);
   }
   input, select { width: 100%; }
-  input:focus, select:focus { outline: none; border-color: Highlight; box-shadow: 0 0 0 3px color-mix(in srgb, Highlight 22%, transparent); }
-  button { min-height: 32px; padding: 6px 14px; font-weight: 600; cursor: pointer; }
-  button:hover:not(:disabled) { background: color-mix(in srgb, var(--fg) 7%, transparent); }
-  #save { background: var(--fg); color: var(--bg); border-color: transparent; }
-  #save:hover:not(:disabled) { background: var(--fg); opacity: .88; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
-  .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--fg) 4%, transparent); }
-  #msg { margin: 0; overflow-wrap: anywhere; color: var(--muted); }
-  #msg[data-tone="ok"] { color: var(--ok); }
-  #msg[data-tone="danger"] { color: var(--danger); }
+  input::placeholder { color: var(--fg-faint); }
+  input:hover:not(:disabled):not(:focus),
+  select:hover:not(:disabled):not(:focus) { border-color: var(--line-strong); }
+  input:focus, select:focus {
+    outline: none;
+    background: var(--bg);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-tint);
+  }
+  .select-wrap { position: relative; }
+  .select-wrap select { appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer; }
+  .select-chev {
+    position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+    width: 14px; height: 14px; color: var(--muted); pointer-events: none;
+    fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+  }
+
+  button {
+    min-height: 31px;
+    padding: 5px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    background: var(--bg);
+  }
+  button:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
+  button:active:not(:disabled) { transform: scale(0.985); }
+  #save {
+    background: var(--fg);
+    color: var(--on-primary);
+    border-color: transparent;
+    box-shadow: var(--shadow-xs);
+  }
+  #save:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--fg) 88%, var(--bg-solid));
+    border-color: transparent;
+  }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 11px 16px;
+    border-top: 1px solid var(--line);
+    background: var(--bg2);
+  }
+  #msg {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+    color: var(--muted);
+  }
+  #msg:empty { display: none; }
+  #msg[data-tone="ok"] {
+    padding: 2px 9px;
+    border-radius: var(--r-pill);
+    background: var(--ok-tint);
+    color: var(--ok);
+  }
+  #msg[data-tone="danger"] {
+    padding: 2px 9px;
+    border-radius: var(--r-pill);
+    background: var(--danger-tint);
+    color: var(--danger);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
 </style>
 </head>
 <body>
   <form id="preferences">
     <fieldset id="fields" disabled>
-      <div class="field">
-        <label for="default_vault" data-en="Default vault">默认知识库</label>
-        <input id="default_vault" maxlength="512" aria-describedby="vault-hint">
-        <p class="hint" id="vault-hint" data-en="Enter a registered vault's name or full path. Leave empty to use the vault Obsidian opened most recently. To register a folder, choose Add vault in the workbench.">填写已登记库的名称或完整路径。留空自动使用 Obsidian 最近打开的知识库。要登记新目录，请在工作台选择「添加知识库」。</p>
+      <div class="group">
+        <p class="group-label" data-en="Vault & Folders">知识库与目录</p>
+        <div class="field">
+          <label for="default_vault" data-en="Default vault">默认知识库</label>
+          <input id="default_vault" maxlength="512" aria-describedby="vault-hint">
+          <p class="hint" id="vault-hint" data-en="Enter a registered vault's name or full path. Leave empty to use the vault Obsidian opened most recently. To register a folder, choose Add vault in the workbench.">填写已登记库的名称或完整路径。留空自动使用 Obsidian 最近打开的知识库。要登记新目录，请在工作台选择「添加知识库」。</p>
+        </div>
+        <div class="field">
+          <label for="inbox_folder" data-en="Inbox folder">收件箱目录</label>
+          <input id="inbox_folder" maxlength="120" placeholder="Inbox" aria-describedby="inbox-hint">
+          <p class="hint" id="inbox-hint" data-en="Folder relative to the vault, for example Inbox or Notes/Inbox.">填写库内相对路径，例如 Inbox 或 Notes/Inbox。</p>
+        </div>
+        <div class="field">
+          <label for="companion_folder_root" data-en="Partner folders root">伙伴文件夹上级目录</label>
+          <input id="companion_folder_root" maxlength="120" placeholder="伙伴" aria-describedby="companion-root-hint">
+          <p class="hint" id="companion-root-hint" data-en="Partners without a custom folder save under this folder (root/partner name). Leave empty to only use custom partner folders.">未单独指定文件夹的伙伴默认保存到「此目录/伙伴名」。留空则仅在工作台单独指定过文件夹的伙伴使用专属目录。</p>
+        </div>
+        <div class="field">
+          <label for="daily_folder" data-en="Daily note folder override">日记目录覆盖</label>
+          <input id="daily_folder" maxlength="240" placeholder="Journal/Daily" aria-describedby="daily-hint">
+          <p class="hint" id="daily-hint" data-en="Leave empty to use the folder set in Obsidian's Daily Notes configuration.">留空使用 Obsidian「日记」配置中的目录。</p>
+        </div>
       </div>
-      <div class="field">
-        <label for="inbox_folder" data-en="Inbox folder">收件箱目录</label>
-        <input id="inbox_folder" maxlength="120" placeholder="Inbox" aria-describedby="inbox-hint">
-        <p class="hint" id="inbox-hint" data-en="Folder relative to the vault, for example Inbox or Notes/Inbox.">填写库内相对路径，例如 Inbox 或 Notes/Inbox。</p>
-      </div>
-      <div class="field">
-        <label for="daily_folder" data-en="Daily note folder override">日记目录覆盖</label>
-        <input id="daily_folder" maxlength="240" placeholder="Journal/Daily" aria-describedby="daily-hint">
-        <p class="hint" id="daily-hint" data-en="Leave empty to use the folder set in Obsidian's Daily Notes configuration.">留空使用 Obsidian「日记」配置中的目录。</p>
-      </div>
-      <div class="field">
-        <label for="insert_style" data-en="@ reference format">@ 引用格式</label>
-        <select id="insert_style">
-          <option value="wikilink" data-en="Wikilink and path">双链与路径</option>
-          <option value="path" data-en="Relative path">仅相对路径</option>
-        </select>
+      <div class="group">
+        <p class="group-label" data-en="Appearance & Behavior">外观与交互</p>
+        <div class="field">
+          <label for="font_size" data-en="Workbench font size">工作台字体大小</label>
+          <div class="select-wrap">
+            <select id="font_size" aria-describedby="font-size-hint">
+              <option value="compact" data-en="Compact (13.5px)">紧凑 (13.5px)</option>
+              <option value="default" data-en="Standard (15px)">标准 (15px)</option>
+              <option value="large" data-en="Large (16.5px)">偏大 (16.5px)</option>
+              <option value="xlarge" data-en="Extra large (18px)">特大 (18px)</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+          <p class="hint" id="font-size-hint" data-en="Scales note text, daily notes, and lists in the workbench. You can also switch it live in the workbench settings.">调整工作台笔记正文、日记和列表字号，也可以在工作台右上角设置里实时切换。</p>
+        </div>
+        <div class="field">
+          <label for="font_weight" data-en="Body font weight">全局正文字重</label>
+          <div class="select-wrap">
+            <select id="font_weight" aria-describedby="font-weight-hint">
+              <option value="normal" data-en="Regular (400)">标准 (400)</option>
+              <option value="medium" data-en="Medium (500)">中等 (500)</option>
+              <option value="semibold" data-en="Semibold (600)">偏粗 (600)</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+          <p class="hint" id="font-weight-hint" data-en="Controls body prose weight across notes and daily entries. Medium improves clarity in dark mode.">调整笔记与日记正文的字重，深色模式下默认「中等」以提升阅读清晰度。</p>
+        </div>
+        <div class="field">
+          <label for="line_height" data-en="Body line height">全局正文行距</label>
+          <div class="select-wrap">
+            <select id="line_height" aria-describedby="line-height-hint">
+              <option value="compact" data-en="Compact (1.55)">紧凑 (1.55)</option>
+              <option value="default" data-en="Standard (1.75)">标准 (1.75)</option>
+              <option value="relaxed" data-en="Relaxed (1.95)">宽松 (1.95)</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+          <p class="hint" id="line-height-hint" data-en="Adjusts line spacing for note reading, editing, and daily entries.">调整笔记正文、日记与回复预览的行间距。</p>
+        </div>
+        <div class="field">
+          <label for="insert_style" data-en="@ reference format">@ 引用格式</label>
+          <div class="select-wrap">
+            <select id="insert_style">
+              <option value="wikilink" data-en="Wikilink and path">双链与路径</option>
+              <option value="path" data-en="Relative path">仅相对路径</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+        </div>
       </div>
     </fieldset>
     <div class="actions">
