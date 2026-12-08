@@ -1,6 +1,7 @@
 // Builds the note editor and inlines it into ../../obsidian-vault/ui/page.html, then refreshes the
 // package list in ../../obsidian-vault/THIRD_PARTY_NOTICES.md.   Run:  npm ci --ignore-scripts && npm run build
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
+import { minify } from 'terser';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,6 +124,20 @@ function refreshCellPreview(cell, view) {
   },
 };
 
+// Tiny is published as a classic browser script. Its final assignment reads
+// a global variable that is local once esbuild wraps the file as a module.
+const mermaidModule = {
+  name: 'mermaid-module',
+  setup(build) {
+    build.onLoad({ filter: /mermaid\.tiny\.js$/ }, ({ path }) => {
+      const source = readFileSync(path, 'utf8');
+      const browserExport = 'globalThis["mermaid"] = globalThis.__esbuild_esm_mermaid_nm["mermaid"].default;';
+      if (!source.endsWith(browserExport + '\n')) throw new Error('Mermaid Tiny browser export changed');
+      return { contents: source.replace(browserExport, 'module.exports = __esbuild_esm_mermaid_nm["mermaid"].default;') };
+    });
+  },
+};
+
 const result = await build({
   entryPoints: [join(here, 'src', 'entry.js')],
   bundle: true,
@@ -131,14 +146,20 @@ const result = await build({
   format: 'iife',
   globalName: 'NoteEditorBundle',
   target: 'chrome110',
-  legalComments: 'none',
-  charset: 'ascii',
+  legalComments: 'eof',
+  charset: 'utf8',
   metafile: true,
   logLevel: 'warning',
-  plugins: [workbenchImageAdapter],
+  plugins: [workbenchImageAdapter, mermaidModule],
 });
 
-let script = result.outputFiles[0].text;
+// The remote host sends this HTML in JSON. Single-quoted JS literals
+// save the extra escaping required for double-quoted ones.
+let { code: script } = await minify(result.outputFiles[0].text, {
+  compress: { passes: 2 },
+  format: { quote_style: 1, inline_script: true, comments: /@license|@preserve|^!/i },
+});
+script = script.replace(/^\/\*![\s\S]*?\*\//gm, (notice) => notice.replace(/^[ \t]+$/gm, ''));
 if (/<\/script|<script|<!--/i.test(script)) {
   // Keep sequences the HTML parser treats specially out of the inline script.
   script = script.replace(/<(\/?script|!--)/gi, '\\x3C$1');
@@ -157,10 +178,11 @@ for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
 }
 if ([...packages.keys()].some((name) => /^react(-dom)?$/.test(name))) throw new Error('React must not be part of the bundle');
 
-const css = readFileSync(join(here, 'node_modules', '@atomic-editor', 'editor', 'dist', 'styles', 'inline-preview.css'), 'utf8');
+const editorCss = readFileSync(join(here, 'node_modules', '@atomic-editor', 'editor', 'dist', 'styles', 'inline-preview.css'), 'utf8');
+const { code: css } = await transform(editorCss, { loader: 'css', minify: true });
 if (/<\/style/i.test(css)) throw new Error('the editor styles contain a style end tag');
 
-const banner = '/* Built from scripts/editor with @atomic-editor/editor and CodeMirror 6 (MIT). See THIRD_PARTY_NOTICES.md. */';
+const banner = '/* Built from scripts/editor. See THIRD_PARTY_NOTICES.md. */';
 let page = readFileSync(pagePath, 'utf8');
 const swap = (pattern, block, anchor) => {
   if (pattern.test(page)) {
@@ -172,6 +194,11 @@ const swap = (pattern, block, anchor) => {
 };
 swap(/<style id="vendor-note-editor-css">[\s\S]*?<\/style>\n/, `<style id="vendor-note-editor-css">\n${banner}\n${css}\n</style>\n`, '<style>\n:root {');
 swap(/<script id="vendor-note-editor">[\s\S]*?<\/script>\n/, `<script id="vendor-note-editor">\n${banner}\n${script}\n</script>\n`, '<script type="module">\n');
+// Keep the resource within the remote MCP Apps transport budget as JSON too.
+const resourceBytes = Buffer.byteLength(JSON.stringify(page));
+if (resourceBytes > 4 * 1024 * 1024 - 64 * 1024) {
+  throw new Error(`The workbench exceeds the remote MCP Apps resource budget (${resourceBytes} bytes)`);
+}
 writeFileSync(pagePath, page);
 
 // Package list for the notices file.
@@ -189,9 +216,11 @@ for (const [name, dir] of [...packages].sort(([a], [b]) => a.localeCompare(b))) 
 }
 const section = [
   '<!-- editor-notices:start -->',
-  '## 笔记编辑器（CodeMirror 6 与 @atomic-editor/editor）',
+  '## 笔记编辑器与 Mermaid 渲染',
   '',
   '笔记的实时预览编辑器由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor)（Obsidian 风格的实时预览）和 [CodeMirror 6](https://codemirror.net/) 组成。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`cd scripts/editor && npm ci --ignore-scripts && npm run build`。',
+  '',
+  '编辑器和 Markdown 预览共用 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器，同样随工作台打包。',
   '',
   '打包进页面的包：',
   '',
@@ -202,6 +231,12 @@ const section = [
   '### 许可全文',
   '',
   ...[...licenses].flatMap(([text, names]) => [`适用于：${names.join('、')}`, '', '```text', text, '```', '']),
+  'Mermaid Tiny 随包提供的第三方声明：',
+  '',
+  '```text',
+  readFileSync(join(here, 'node_modules', '@mermaid-js', 'tiny', 'THIRD_PARTY_NOTICES'), 'utf8').trim(),
+  '```',
+  '',
   '<!-- editor-notices:end -->',
 ].join('\n');
 let notices = readFileSync(noticesPath, 'utf8');

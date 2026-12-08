@@ -45,9 +45,11 @@ OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 <!-- editor-notices:start -->
-## 笔记编辑器（CodeMirror 6 与 @atomic-editor/editor）
+## 笔记编辑器与 Mermaid 渲染
 
 笔记的实时预览编辑器由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor)（Obsidian 风格的实时预览）和 [CodeMirror 6](https://codemirror.net/) 组成。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`cd scripts/editor && npm ci --ignore-scripts && npm run build`。
+
+编辑器和 Markdown 预览共用 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器，同样随工作台打包。
 
 打包进页面的包：
 
@@ -73,6 +75,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 | @lezer/lr | 1.4.13 | MIT |
 | @lezer/markdown | 1.8.3 | MIT |
 | @marijn/find-cluster-break | 1.0.4 | MIT |
+| @mermaid-js/tiny | 12.4.1 | MIT |
 | style-mod | 4.1.5 | MIT |
 | w3c-keyname | 2.2.8 | MIT |
 
@@ -234,6 +237,32 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+适用于：@mermaid-js/tiny
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014 - 2022 Knut Sveidqvist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 适用于：style-mod
 
 ```text
@@ -280,6 +309,57 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+```
+
+Mermaid Tiny 随包提供的第三方声明：
+
+```text
+Third-party notices for mermaid
+===============================
+
+Pele
+----
+
+The `layered` layout engine in src/rendering-util/layout-algorithms/layered/ and its edge path
+builder in src/rendering-util/rendering-elements/ are ported from mermaid-v13
+(packages/core/src/layout/ and packages/diagram-flowchart/src/render/edges.ts), which ported them
+from, or based them on, Pele (https://github.com/obsidianmd/pele). Each file's header says where
+it came from. Pele is used under the MIT License:
+
+  src/rendering-util/layout-algorithms/layered/compound.ts
+  src/rendering-util/layout-algorithms/layered/index.ts
+  src/rendering-util/layout-algorithms/layered/layered.ts
+  src/rendering-util/layout-algorithms/layered/types.ts
+  src/rendering-util/rendering-elements/routeGeometry.ts
+  src/rendering-util/rendering-elements/routePath.ts
+
+and, in the source repository only, the test files in layered/ (*.spec.ts, layered.fixtures.ts
+and validate.test-support.ts).
+
+The @mermaid-js/tiny package and the bundled builds include this code too; this notice ships
+with both packages.
+
+MIT License
+
+Copyright (c) 2026 kepano
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 <!-- editor-notices:end -->

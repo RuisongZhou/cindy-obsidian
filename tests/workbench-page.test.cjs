@@ -117,6 +117,9 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
         response.setHeader('content-type', 'text/javascript').end(transport + '\n' + pageScript);
       } else if (['/ui/local-bootstrap.js', '/ui/local-workbench.js', '/ui/local-workbench.html'].includes(url.pathname)) {
         const file = await fs.readFile(path.join(ui, path.basename(url.pathname)));
+        if (url.pathname.endsWith('.html')) {
+          response.setHeader('content-security-policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:");
+        }
         response.setHeader('content-type', url.pathname.endsWith('.js') ? 'text/javascript' : 'text/html').end(file);
       } else {
         response.statusCode = 404;
@@ -349,6 +352,129 @@ test('workbench renders local images in all three views and retries a failed tab
   `);
   await page.waitFor(/data-note-images="https:\/\/images\.example\.invalid\/picture\.png\?token=example"/);
   await page.waitFor(/data-daily-image="loaded"/);
+});
+
+test('Mermaid diagrams fit narrow panes, resize, and fall back to source in every preview', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const flowchart = ['```mermaid', 'flowchart LR', 'A[开始] --> B[Check the available width] --> C[Render and review the output] --> D[完成]', '```'].join('\n');
+  const invalid = ['```mermaid', 'flowchart TD', 'A --> [', '```'].join('\n');
+  const sequence = ['~~~Mermaid', 'sequenceDiagram', 'Alice->>Bob: Hello', '~~~'].join('\n');
+  const markdown = [flowchart, invalid, sequence].join('\n\n');
+  const note = '# Plan\n\n' + markdown + '\n';
+  let saveRequests = 0;
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), note);
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+    return (tool, args, reply) => {
+      if (tool === 'save_note_source') saveRequests++;
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: markdown } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    document.body.style.width = '340px';
+    const editor = () => document.querySelector('#doc .cm-editor');
+    function diagramStates(root) {
+      return [...root.querySelectorAll('.mermaid-preview')].map((preview) => {
+        const image = preview.querySelector('img');
+        if (image?.naturalWidth) {
+          const svg = decodeURIComponent(image.src.split(',')[1]);
+          return svg.includes('开始') ? 'flowchart' : svg.includes('Hello') ? 'sequence' : 'unknown';
+        }
+        if (preview.querySelector('.mermaid-error') && preview.querySelector('code').textContent.includes('A --> [')) return 'source';
+        return 'pending';
+      }).join(',');
+    }
+    function checkResize(root) {
+      const body = root.querySelector('.mermaid-body');
+      const image = body?.querySelector('img');
+      const handle = body?.querySelector('.note-image-resize');
+      if (!image?.naturalWidth || !handle || handle.hidden) return false;
+      const initial = image.getBoundingClientRect();
+      if (image.width >= Number(image.getAttribute('width')) || initial.width < 100 ||
+          initial.width > body.clientWidth || body.scrollWidth > body.clientWidth + 1) return false;
+      handle.setPointerCapture = () => {};
+      const send = (type, clientX) => handle.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, pointerId: 1, button: 0, clientX,
+      }));
+      send('pointerdown', 100);
+      send('pointermove', 36);
+      send('pointerup', 36);
+      const smaller = image.getBoundingClientRect();
+      const pane = body.getBoundingClientRect();
+      const centered = (rect) => Math.abs((rect.left + rect.right) - (pane.left + pane.right)) < 2;
+      if (Math.abs(initial.width - smaller.width - 64) > 2 ||
+          Math.abs(initial.height / initial.width - smaller.height / smaller.width) > 0.02 ||
+          !centered(initial) || !centered(smaller)) return false;
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      return Math.abs(image.width - smaller.width - 16) < 2 && image.width <= body.clientWidth;
+    }
+    const expected = 'flowchart,source,sequence';
+    let step = 0;
+    let originalChart;
+    const tick = setInterval(() => {
+      if (step === 0 && editor() && diagramStates(editor()) === expected) {
+        document.body.dataset.mermaidNoteResize = checkResize(editor()) ? 'yes' : 'no';
+        document.body.dataset.mermaidNote = 'rendered';
+        editor().querySelector('.mermaid-edit').click();
+        step++;
+      } else if (step === 1 && editor().querySelector('.cm-line.cm-atomic-fenced-code')?.textContent.includes('mermaid') &&
+          diagramStates(editor()) === 'source,sequence') {
+        document.body.dataset.mermaidEdit = 'source';
+        editor().querySelector('.cm-content').blur();
+        step++;
+      } else if (step === 2 && diagramStates(editor()) === expected) {
+        document.body.dataset.mermaidBlur = 'rendered';
+        document.querySelector('#btn-ask').click();
+        step++;
+      } else if (step === 3 && !document.querySelector('#btn-ask-send').disabled) {
+        document.querySelector('#ask-input').value = 'Show a diagram';
+        document.querySelector('#ask-form').requestSubmit();
+        step++;
+      } else if (step === 4 && diagramStates(document.querySelector('#ask-sheet')) === expected) {
+        document.body.dataset.mermaidReplyResize = checkResize(document.querySelector('#ask-sheet')) ? 'yes' : 'no';
+        document.body.dataset.mermaidReply = 'rendered';
+        document.querySelector('#btn-ask-close').click();
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 5 && diagramStates(document.querySelector('#daily-body')) === expected &&
+          !document.querySelector('.mermaid-stage')) {
+        document.body.dataset.mermaidDailyResize = checkResize(document.querySelector('#daily-body')) ? 'yes' : 'no';
+        document.body.dataset.mermaidDaily = 'rendered';
+        const image = document.querySelector('#daily-body .mermaid-preview img');
+        originalChart = { src: image.src, width: image.width };
+        const dark = document.documentElement.dataset.theme === 'dark';
+        document.body.style.color = dark ? '#000' : '#fff';
+        document.documentElement.style.setProperty('--color-text-primary', dark ? '#000' : '#fff');
+        step++;
+      } else if (step === 6 && diagramStates(document.querySelector('#daily-body')) === expected &&
+          document.querySelector('#daily-body .mermaid-preview img').src !== originalChart.src) {
+        const image = document.querySelector('#daily-body .mermaid-preview img');
+        document.body.dataset.mermaidTheme = image.width === originalChart.width ? 'updated' : 'lost-width';
+        document.body.style.width = '240px';
+        const body = image.closest('.mermaid-body');
+        document.body.dataset.mermaidNarrower = image.width < originalChart.width &&
+          image.width <= body.clientWidth && body.scrollWidth <= body.clientWidth + 1 ? 'fits' : 'overflows';
+        clearInterval(tick);
+      }
+    }, 100);
+  `);
+  await page.waitFor(/data-mermaid-note="rendered"/);
+  await page.waitFor(/data-mermaid-note-resize="yes"/);
+  await page.waitFor(/data-mermaid-edit="source"/);
+  await page.waitFor(/data-mermaid-blur="rendered"/);
+  await page.waitFor(/data-mermaid-reply="rendered"/);
+  await page.waitFor(/data-mermaid-reply-resize="yes"/);
+  await page.waitFor(/data-mermaid-daily="rendered"/);
+  await page.waitFor(/data-mermaid-daily-resize="yes"/);
+  await page.waitFor(/data-mermaid-theme="updated"/);
+  await page.waitFor(/data-mermaid-narrower="fits"/);
+  assert.equal(saveRequests, 0, 'viewing and editing focus do not change the Markdown');
 });
 
 test('table cells wrap in narrow panes and extra columns scroll within the table', { skip: !chrome && 'no Chrome found' }, async (t) => {

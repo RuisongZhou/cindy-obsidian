@@ -32,6 +32,8 @@ import {
   tables,
   wikiLinks,
 } from '@atomic-editor/editor';
+import { mermaidEditor } from './mermaid-editor.js';
+export { createMermaidPreview, isMermaidFence, setMermaidTheme } from './mermaid.js';
 
 // Syntax highlighters for fenced code blocks (uses bundled Lezer parsers + lightweight stream grammars).
 const plainCodeLanguage = StreamLanguage.define({
@@ -609,6 +611,7 @@ function create(options) {
         }),
         frontmatterLook,
         obsidianLook,
+        mermaidEditor(labels.mermaid),
         ...(images ? [imagePreview.of(images), pictures] : []),
         markdownLanguage.data.of({ closeBrackets: { brackets: ['(', '[', '{', "'", '"', '*', '_', '`'] } }),
         atomicMarkdownSyntax,

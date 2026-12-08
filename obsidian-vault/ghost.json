@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.2.1",
-  "releaseNotes": "工作台仅支持打开知识库内的 PDF、DOCX、XLSX 和 PPTX 普通文件，由知识库所在电脑的系统默认应用打开。点击不支持的附件链接时会显示格式提示。",
+  "version": "1.2.2",
+  "releaseNotes": "实时编辑器、日记和伙伴回复预览可渲染 Mermaid 图表。图表默认适应侧栏宽度，支持拖动缩放。编辑器可切回源码，渲染失败时显示错误提示和原始源码。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
