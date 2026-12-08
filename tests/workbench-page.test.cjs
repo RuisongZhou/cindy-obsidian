@@ -202,70 +202,98 @@ test('attachment wikilinks and Markdown file links open on the vault computer', 
   const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
     await fs.mkdir(path.join(vault, 'Attachments'));
     await fs.writeFile(path.join(vault, 'Attachments', name), '');
-    await fs.writeFile(path.join(vault, 'Attachments', '图 纸.sketch'), '');
-    await fs.writeFile(path.join(vault, 'Plan.md'), '> 可编辑源文件：[[' + name + ']]\n\n[设计文件](Attachments/图%20纸.sketch)\n\n[[Other]]');
+    await fs.writeFile(path.join(vault, 'Attachments', '图 纸.pdf'), '');
+    await fs.writeFile(path.join(vault, 'Attachments', '图纸.sketch'), '');
+    await fs.writeFile(path.join(vault, 'Plan.md'), [
+      '> 可编辑源文件：[[' + name + ']]', '[设计文件](Attachments/图%20纸.pdf)',
+      '[[图纸.sketch]]', '[未支持的附件](Attachments/图纸.sketch)', '[[Other]]',
+    ].join('\n\n'));
     await fs.writeFile(path.join(vault, 'Other.md'), 'Other note body');
     await fs.writeFile(path.join(path.dirname(vault), 'outside.pptx'), '');
     await fs.writeFile(path.join(vault, 'start.command'), '');
-    const { links } = await rpc('resolve_links', { from: 'Plan.md', targets: [name, '图 纸.sketch', 'Other', '../outside.pptx', 'Missing.pptx'] });
+    const { links } = await rpc('resolve_links', { from: 'Plan.md', targets: [name, '图 纸.pdf', 'Other', '../outside.pptx', 'Missing.pptx'] });
     assert.deepEqual(links.map(({ path, attachment }) => [path, attachment]), [
-      ['Attachments/' + name, true], ['Attachments/图 纸.sketch', true], ['Other.md', undefined], [null, true], [null, true],
+      ['Attachments/' + name, true], ['Attachments/图 纸.pdf', true], ['Other.md', undefined], [null, true], [null, true],
     ]);
-    const uri = pathToFileURL(path.join(await fs.realpath(vault), 'Attachments', '图 纸.sketch')).href;
+    const uri = pathToFileURL(path.join(await fs.realpath(vault), 'Attachments', '图 纸.pdf')).href;
     const markdown = await rpc('resolve_links', { from: 'Plan.md', markdown: true, targets: [uri, 'Other.md'] });
     assert.deepEqual(markdown.links.map(({ path, attachment }) => [path, attachment]), [
-      ['Attachments/图 纸.sketch', true], ['Other.md', false],
+      ['Attachments/图 纸.pdf', true], ['Other.md', false],
     ]);
+    for (const file of ['说明.docx', '数据.xlsx']) {
+      const relative = 'Attachments/' + file;
+      await fs.writeFile(path.join(vault, relative), '');
+      assert.deepEqual(await rpc('open_note_attachment', { path: relative }), { launchRequested: true, path: relative });
+    }
     await assert.rejects(rpc('resolve_links', { markdown: true, targets: [pathToFileURL(path.join(path.dirname(vault), 'outside.pptx')).href] }), { errorCode: 'PATH_OUTSIDE_VAULT' });
     await assert.rejects(rpc('open_note_attachment', { path: '../outside.pptx' }), { errorCode: 'PATH_OUTSIDE_VAULT' });
     await assert.rejects(rpc('open_note_attachment', { path: 'Missing.pptx' }), { errorCode: 'NOTE_NOT_FOUND' });
-    await assert.rejects(rpc('open_note_attachment', { path: 'start.command' }), { errorCode: 'ATTACHMENT_LAUNCHER' });
+    for (const file of ['start.command', 'Attachments/图纸.sketch']) {
+      await assert.rejects(rpc('open_note_attachment', { path: file }), { errorCode: 'UNSUPPORTED_ATTACHMENT_FORMAT' });
+    }
+    await fs.mkdir(path.join(vault, 'folder.pdf'));
+    await assert.rejects(rpc('open_note_attachment', { path: 'folder.pdf' }), { errorCode: 'NOT_REGULAR_FILE' });
     if (process.platform !== 'win32') {
       await fs.symlink(path.join(path.dirname(vault), 'outside.pptx'), path.join(vault, 'symlink.pptx'));
       await assert.rejects(rpc('open_note_attachment', { path: 'symlink.pptx' }), { errorCode: 'SYMLINK_FORBIDDEN' });
     }
   }, `
-    let clicked = false;
+    let step = 0;
+    function clickMarkdown(label) {
+      const link = [...document.querySelectorAll('#doc .cm-atomic-link')].find((node) => node.textContent === label);
+      const rect = link?.getBoundingClientRect();
+      if (!rect?.width) return false;
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: rect.right - 2, clientY: rect.top + rect.height / 2 }));
+      return true;
+    }
     const timer = setInterval(() => {
-      if (clicked) {
-        if (!document.querySelector('#status').textContent.includes('.pptx')) return;
-        document.body.dataset.powerpointOpened = 'yes';
-        const file = [...document.querySelectorAll('#doc .cm-atomic-link')].find((node) => node.textContent === '设计文件');
-        if (!file) return;
-        const rect = file.getBoundingClientRect();
-        if (!rect.width) return;
+      const status = document.querySelector('#status');
+      if (step === 0) {
+        const link = document.querySelector('#doc .cm-atomic-wiki-link-resolved[data-wiki-link-target$=".pptx"]');
+        if (!link) return;
+        link.click();
+        step++;
+      } else if (step === 1 && status.textContent.includes('.pptx') && clickMarkdown('设计文件')) {
+        step++;
+      } else if (step === 2 && status.textContent.includes('Attachments/图 纸.pdf')) {
+        const link = document.querySelector('#doc .cm-atomic-wiki-link-resolved[data-wiki-link-target$=".sketch"]');
+        if (!link) return;
+        link.click();
+        step++;
+      } else if (step === 3 && status.textContent.startsWith('Unsupported attachment format') && clickMarkdown('未支持的附件')) {
+        status.textContent = '';
+        document.body.dataset.wikiRejected = 'yes';
+        step++;
+      } else if (step === 4 && status.textContent.startsWith('Unsupported attachment format')) {
+        document.body.dataset.markdownRejected = 'yes';
         clearInterval(timer);
-        file.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: rect.right - 2, clientY: rect.top + rect.height / 2 }));
-        return;
       }
-      const link = document.querySelector('#doc .cm-atomic-wiki-link-resolved[data-wiki-link-target$=".pptx"]');
-      if (!link) return;
-      clicked = true;
-      link.click();
     }, 30);
   `, `
     const assert = require('node:assert/strict');
     const path = require('node:path');
     const { pathToFileURL } = require('node:url');
-    const attachment = path.join(__dirname, 'vault', 'Attachments', ${JSON.stringify(name)});
-    const sketch = path.join(__dirname, 'vault', 'Attachments', '图 纸.sketch');
+    const files = [${JSON.stringify(name)}, '图 纸.pdf', '说明.docx', '数据.xlsx']
+      .map((name) => path.join(__dirname, 'vault', 'Attachments', name));
     require('node:child_process').execFile = (command, args, options, callback) => {
-      const target = args.at(-1);
-      const isSketch = target === sketch || target === pathToFileURL(sketch).href;
       if (process.platform === 'darwin') {
         assert.equal(command, '/usr/bin/open');
-        assert.deepEqual(args, isSketch ? [sketch] : ['-b', 'com.microsoft.Powerpoint', attachment]);
+        assert.equal(args.length, 1);
+        assert.ok(files.includes(args[0]));
       } else if (process.platform === 'win32') {
-        assert.deepEqual([command, ...args], ['rundll32.exe', 'url.dll,FileProtocolHandler', pathToFileURL(isSketch ? sketch : attachment).href]);
+        assert.deepEqual([command, ...args.slice(0, 1)], ['rundll32.exe', 'url.dll,FileProtocolHandler']);
+        assert.equal(args.length, 2);
+        assert.ok(files.some((file) => pathToFileURL(file).href === args[1]));
       } else {
-        assert.deepEqual([command, ...args], ['xdg-open', isSketch ? sketch : attachment]);
+        assert.equal(command, 'xdg-open');
+        assert.equal(args.length, 1);
+        assert.ok(files.includes(args[0]));
       }
       callback(null, '', '');
     };
   `);
-  await page.waitFor(/data-powerpoint-opened="yes"/);
-  await page.waitFor(/Sent an open request to the vault computer for Attachments\/图 纸\.sketch/);
-  assert.equal(page.calls.filter((tool) => tool === 'open_note_attachment').length, 2);
+  await page.waitFor(/data-wiki-rejected="yes"[^>]*data-markdown-rejected="yes"/);
+  assert.equal(page.calls.filter((tool) => tool === 'open_note_attachment').length, 4);
   assert.equal(page.calls.filter((tool) => tool === 'open_note_editor').length, 1, 'the attachment click does not replace the open note');
 });
 

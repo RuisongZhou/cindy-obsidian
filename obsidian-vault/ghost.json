@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.2.0",
-  "releaseNotes": "修复调整正文及表格图片宽度时预览闪动的问题。工作台支持通过双链和普通 Markdown 链接打开库内附件，PowerPoint 文件在 Mac 上交给 Microsoft PowerPoint。",
+  "version": "1.2.1",
+  "releaseNotes": "工作台仅支持打开知识库内的 PDF、DOCX、XLSX 和 PPTX 普通文件，由知识库所在电脑的系统默认应用打开。点击不支持的附件链接时会显示格式提示。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",

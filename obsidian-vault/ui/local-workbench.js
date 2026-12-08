@@ -1647,9 +1647,11 @@ async function openAttachment(d, path) {
     if (vault?.id === d.vaultId) setStatus(ui('已向知识库所在电脑发送打开请求：' + path, 'Sent an open request to the vault computer for ' + path));
   } catch (error) {
     if (vault?.id !== d.vaultId) return;
-    reportError(error, '无法在知识库所在电脑打开附件。', error.code === 'POWERPOINT_OPEN_FAILED'
-      ? 'Could not open the attachment with Microsoft PowerPoint on the vault computer.'
-      : 'Could not open the attachment on the vault computer.');
+    if (error.code === 'UNSUPPORTED_ATTACHMENT_FORMAT') {
+      setStatus(ui('工作台不支持打开这种附件格式。目前支持 PDF、DOCX、XLSX 和 PPTX。', 'Unsupported attachment format. The workbench opens PDF, DOCX, XLSX and PPTX files.'));
+      return;
+    }
+    reportError(error, '无法在知识库所在电脑用系统默认应用打开附件。', 'Could not open the attachment with the default app on the vault computer.');
   }
 }
 

@@ -1,5 +1,9 @@
 # Obsidian 知识库验收记录
 
+## 1.2.1 附件格式限制
+
+- 在装有 Cindy 0.1.167、Obsidian 1.15.1 的 Mac 上，用无头 Chrome 158 和真实插件工作进程验证 PDF、DOCX、XLSX 和 PPTX 交给系统默认应用，其他格式在双链和 Markdown 链接中均显示提示。测试也验证目录、符号链接及库外文件被拒绝，并以替身捕获系统应用启动请求。
+
 ## 1.2.0 附件链接
 
 - 工作台可从双链、普通 Markdown 链接和指向库内文件的 `file://` 链接打开附件。Mac 上的 PowerPoint 文件交给 Microsoft PowerPoint，其他常规附件交给系统关联的应用。库内笔记仍在工作台中打开。

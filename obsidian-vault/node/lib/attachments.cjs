@@ -4,19 +4,15 @@ const { fileURLToPath } = require('node:url');
 const { makeError } = require('./errors.cjs');
 const { isPathInsideRoot, resolveSafeVaultTarget } = require('./paths.cjs');
 
-const POWERPOINT_EXTENSIONS = new Set(['.ppt', '.pptx', '.pps', '.ppsx']);
-const LAUNCHER_EXTENSIONS = new Set([
-  '.app', '.appref-ms', '.appx', '.appxbundle', '.bat', '.cmd', '.com', '.command', '.cpl', '.desktop',
-  '.exe', '.hta', '.inetloc', '.jar', '.js', '.jse', '.lnk', '.msi', '.msix', '.msixbundle', '.msp',
-  '.pif', '.pkg', '.ps1', '.py', '.reg', '.scf', '.scr', '.sh', '.url', '.vb', '.vbe', '.vbs',
-  '.webloc', '.workflow', '.wsf', '.wsh',
-]);
+const DOCUMENT_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.pptx']);
 
 function relativeAttachmentTarget(vaultPath, relative) {
   const target = resolveSafeVaultTarget(vaultPath, relative, { requiredExt: null, mustExist: true });
-  if (LAUNCHER_EXTENSIONS.has(path.extname(target.rel).toLowerCase()) ||
-      (process.platform !== 'win32' && (fs.lstatSync(target.abs).mode & 0o111))) {
-    throw makeError('ATTACHMENT_LAUNCHER', '工作台无法打开可执行文件或系统快捷方式。');
+  if (!DOCUMENT_EXTENSIONS.has(path.extname(target.rel).toLowerCase())) {
+    throw makeError('UNSUPPORTED_ATTACHMENT_FORMAT', '工作台不支持打开这种附件格式。目前支持 PDF、DOCX、XLSX 和 PPTX。');
+  }
+  if (process.platform !== 'win32' && (fs.lstatSync(target.abs).mode & 0o111)) {
+    throw makeError('ATTACHMENT_LAUNCHER', '工作台无法打开具有执行权限的附件。');
   }
   return target;
 }
@@ -86,4 +82,4 @@ function resolveMarkdownFileLink(vaultPath, href, folder) {
   throw failure;
 }
 
-module.exports = { POWERPOINT_EXTENSIONS, relativeAttachmentTarget, resolveAttachmentLink, resolveMarkdownFileLink };
+module.exports = { relativeAttachmentTarget, resolveAttachmentLink, resolveMarkdownFileLink };
