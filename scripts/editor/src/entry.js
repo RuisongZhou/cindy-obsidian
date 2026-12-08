@@ -328,15 +328,22 @@ class PictureWidget extends WidgetType {
   toDOM(view) {
     const box = document.createElement('div');
     box.className = 'cm-atomic-image';
-    box.append(this.images.render(this.ref, (width) => {
+    box.append(this.images.render(this.ref, this.resizeHandler(box, view)));
+    return box;
+  }
+  updateDOM(box, view, previous) {
+    return this.images === previous.images &&
+      this.images.update(box.firstElementChild, this.ref, this.resizeHandler(box, view));
+  }
+  resizeHandler(box, view) {
+    return (width) => {
       if (!box.isConnected || view.state.readOnly) return;
       const from = view.posAtDOM(box) - this.distance;
       const to = from + this.raw.length;
       if (from < 0 || view.state.sliceDoc(from, to) !== this.raw) return;
       const insert = this.images.resizeSource(this.raw, this.ref, width);
       if (insert !== this.raw) view.dispatch({ changes: { from, to, insert }, userEvent: 'input.resize' });
-    }));
-    return box;
+    };
   }
 }
 const pictures = StateField.define({
@@ -613,6 +620,7 @@ function create(options) {
           images: images && {
             parse: (raw, doc) => parseTableImages(raw, doc, images.parse),
             render: images.render,
+            update: images.update,
             resizeSource: images.resizeSource,
             // Reference-style images can change when the edit only touches a definition outside the table.
             refreshOnChange: (tr) => tr.annotation(remote),

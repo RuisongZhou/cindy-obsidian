@@ -4,6 +4,7 @@ const fsp = require('node:fs/promises');
 const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = require('node:fs').constants;
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { resolveAttachmentLink, resolveMarkdownFileLink } = require('../lib/attachments.cjs');
 const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
 const { makeError } = require('../lib/errors.cjs');
 const { parseFrontmatter } = require('../lib/frontmatter.cjs');
@@ -99,11 +100,14 @@ async function loadNote(params, deferMetadata = false) {
   const backlinks = idx.backlinksMap.get(targetInfo.rel) || [];
   const outlinks = [...meta.wikilinks.map((w) => ({ ...w, embed: false })), ...meta.embeds.map((e) => ({ ...e, embed: true }))].map((wl) => {
     const { note: tNote, ambiguous } = idx.resolveLinkTarget(wl.target, noteFolder);
+    const attachment = !wl.embed && (!tNote || path.posix.extname(wl.target)) && resolveAttachmentLink(idx, wl.target, noteFolder);
+    const resolvedPath = attachment?.path ?? tNote?.path ?? null;
     return {
       target: wl.target,
       embed: wl.embed,
-      resolvedPath: tNote ? tNote.path : null,
-      exists: Boolean(tNote),
+      resolvedPath,
+      exists: Boolean(resolvedPath),
+      ...(attachment && (attachment.path || !tNote) ? { attachment: true, ambiguous: attachment.ambiguous } : {}),
       ambiguousPaths: ambiguous.length > 1 ? ambiguous : undefined,
       heading: wl.heading,
       alias: wl.alias,
@@ -342,17 +346,21 @@ const handlers = {
     }
   },
 
-  // Which notes [[wiki links]] written in a note point to, for the workbench editor.
+  // Which vault files [[wiki links]] point to, for the workbench editor.
   async resolve_links(params = {}) {
     const { vault } = resolveVault(params);
-    const idx = await scanVaultIndex(vault.path);
     const from = typeof params.from === 'string' && params.from ? normalizeRelPath(params.from, '.md') : '';
     const folder = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
     const targets = (Array.isArray(params.targets) ? params.targets : []).filter((target) => typeof target === 'string').slice(0, 40);
+    const idx = params.markdown ? null : await scanVaultIndex(vault.path);
     return {
       vault: vaultRef(vault),
       links: targets.map((target) => {
-        const { note, ambiguous } = idx.resolveLinkTarget(target.slice(0, 300), folder);
+        const reference = target.slice(0, 4096);
+        if (params.markdown) return { target, ...resolveMarkdownFileLink(vault.path, reference, folder) };
+        const { note, ambiguous } = idx.resolveLinkTarget(reference, folder);
+        const attachment = (!note || path.posix.extname(reference)) && resolveAttachmentLink(idx, reference, folder);
+        if (attachment && (attachment.path || !note)) return { target, ...attachment };
         return { target, path: note ? note.path : null, ambiguous: ambiguous.length > 1 };
       }),
     };

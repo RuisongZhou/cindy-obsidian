@@ -1,5 +1,10 @@
 # Obsidian 知识库验收记录
 
+## 1.2.0 附件链接
+
+- 工作台可从双链、普通 Markdown 链接和指向库内文件的 `file://` 链接打开附件。Mac 上的 PowerPoint 文件交给 Microsoft PowerPoint，其他常规附件交给系统关联的应用。库内笔记仍在工作台中打开。
+- 在装有 Cindy 0.1.167、Obsidian 1.15.1 的 Mac 上，用无头 Chrome 158 和真实插件工作进程运行 34 项自动测试。测试点击中文文件名的 PowerPoint 双链和带空格的 Sketch 文件链接，验证发送给系统的打开命令和文件路径。应用启动在测试中由替身捕获。
+
 ## 1.1.8 入口合并
 
 - 左侧栏原有「Obsidian 知识库」（MCP 页面，`sidebar.navigation`）和「Obsidian 本机工作台」（`mainView`）两个入口指向同一份界面，只是传输方式不同。现在只保留 `mainView` 一个侧栏入口，标题与图标沿用「Obsidian 知识库」和 `database`，四种语言的标题同步为各自的插件名。同时移除面向用户主动打开的全局 MCP 视图 `vault-board` 和命令「打开 Obsidian 知识库工作台」。这是维护者的取舍：用户自己打开知识库只需要在本机进行，理由是维护者认为对话里点 Markdown 链接会由 Cindy 直接打开文件，不走知识库界面。保留任务内的页面：模型调用 `open_workbench` 在对话里打开的工作台、输入框入口和回复「一键保存到 Obsidian」。

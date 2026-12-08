@@ -982,6 +982,7 @@ async function handleHostMessage(msg, send) {
       'read_note_source',
       'read_note_image',
       'resolve_links',
+      'open_note_attachment',
       'save_note_source',
       'replace_in_note',
       'manage_tags',
@@ -1026,7 +1027,7 @@ cindy.onHostMessage((message) => handleHostMessage(message));
 // options that require task authorization are never accepted on this channel.
 const localWorkbenchTools = new Set([
   'vault_status', 'list_files', 'search_notes', 'read_note', 'open_note_editor',
-  'read_note_source', 'read_note_image', 'resolve_links', 'save_note_source', 'write_note', 'write_receipt',
+  'read_note_source', 'read_note_image', 'resolve_links', 'open_note_attachment', 'save_note_source', 'write_note', 'write_receipt',
   'daily_note', 'open_in_obsidian', 'pick_vault_dir', 'add_vault_path', 'set_vault_write_policy',
   'companion_folders', 'set_companion_folder', 'list_chat_companions', 'ask_companion',
   'companion_reply', 'open_companion', 'read_note_changes', 'list_unseen_changes', 'mark_changes_seen',

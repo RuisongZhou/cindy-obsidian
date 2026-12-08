@@ -121,7 +121,10 @@
       "description": "작업대 전용: 작업대에서 편집하기 위해 노트의 전체 텍스트(프론트매터 포함)와 수정 시간을 읽습니다. 1 MB를 넘는 노트는 거부됩니다. 모델은 read_note를 사용하세요."
     },
     "resolve_links": {
-      "description": "작업대 전용: 노트에 적힌 [[위키링크]]가 어떤 노트를 가리키는지 판단해 편집기에서 유효한 링크와 찾을 수 없는 링크를 구분합니다. 모델은 read_note 또는 graph_links를 사용하세요."
+      "description": "작업대 전용: [[위키링크]]가 가리키는 보관함의 노트나 지원되는 첨부 파일을 찾습니다. 모델은 read_note 또는 graph_links를 사용하세요."
+    },
+    "open_note_attachment": {
+      "description": "작업대 전용: 첨부 파일 링크를 클릭하면 보관함이 있는 컴퓨터에서 파일을 엽니다."
     },
     "save_note_source": {
       "description": "작업대 전용: 작업대 편집기에서 수정한 전체 텍스트를 기존 노트에 그대로 저장합니다. 읽을 때의 수정 시간이 필요하며, 그 사이 노트가 변경되었으면 저장을 거부합니다. 모델은 write_note 또는 replace_in_note를 사용하세요."

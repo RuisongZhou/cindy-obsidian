@@ -81,7 +81,10 @@
       "description": "仅供工作台调用：读取一篇笔记的完整原文（含 Frontmatter）和修改时间，用于在工作台里编辑；超过 1 MB 的笔记会拒绝。模型读取笔记请用 read_note。"
     },
     "resolve_links": {
-      "description": "仅供工作台调用：判断笔记里写的 [[双链]] 指向知识库里的哪篇笔记，用来在编辑器里区分有效和找不到的链接。模型请用 read_note 或 graph_links。"
+      "description": "仅供工作台调用：解析笔记里的 [[双链]]，查找库内笔记或支持的附件。模型请用 read_note 或 graph_links。"
+    },
+    "open_note_attachment": {
+      "description": "仅供工作台调用：用户点击附件双链时，在知识库所在电脑打开库内附件。"
     },
     "save_note_source": {
       "description": "仅供工作台调用：把用户在工作台编辑器里改好的全文保存回已有笔记，原样写入。必须带上读取时的修改时间，笔记在此期间被改动则拒绝保存。模型修改笔记请用 write_note 或 replace_in_note。"

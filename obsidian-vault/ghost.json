@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.1.12",
-  "releaseNotes": "可编辑笔记的正文及表格图片新增右下角缩放手柄。悬停即可拖动，松手后将显示宽度保存到 Markdown，设定宽度的图片居中显示。表格随面板宽度自动换行，列数过多时可横向滚动。AI 修改已打开的笔记后，工作台会刷新表格及本地图片预览。",
+  "version": "1.2.0",
+  "releaseNotes": "修复调整正文及表格图片宽度时预览闪动的问题。工作台支持通过双链和普通 Markdown 链接打开库内附件，PowerPoint 文件在 Mac 上交给 Microsoft PowerPoint。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
@@ -832,7 +832,7 @@
     },
     {
       "name": "resolve_links",
-      "description": "仅供工作台调用：判断笔记里写的 [[双链]] 指向知识库里的哪篇笔记，用来在编辑器里区分有效和找不到的链接。模型请用 read_note 或 graph_links。",
+      "description": "仅供工作台调用：解析笔记里的双链或 Markdown 文件链接。模型请用 read_note 或 graph_links。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -845,18 +845,32 @@
             "maxItems": 40,
             "items": {
               "type": "string",
-              "maxLength": 300
+              "maxLength": 4096
             },
-            "description": "双链里写的名称（不含 #章节 和 |别名）。"
+            "description": "双链里的目标名称，或 Markdown 文件链接的地址。"
           },
+          "markdown": { "type": "boolean", "description": "为 true 时按普通 Markdown 文件链接解析。" },
           "from": {
             "type": "string",
-            "description": "可选：链接所在笔记的库内相对路径，用来优先匹配同目录的笔记。"
+            "description": "可选：链接所在笔记的库内相对路径，用来优先匹配同目录的文件。"
           },
           "vault": {
             "type": "string",
             "description": "可选：已登记知识库的 ID、名称或路径。"
           }
+        }
+      }
+    },
+    {
+      "name": "open_note_attachment",
+      "description": "仅供工作台响应用户点击文件链接时调用：在知识库所在电脑打开已存在的库内附件。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "description": "附件的精确库内相对路径。" },
+          "vault": { "type": "string", "description": "附件所在的知识库 ID。" }
         }
       }
     },
@@ -1351,6 +1365,11 @@
           ]
         },
         "resolve_links": {
+          "visibility": [
+            "app"
+          ]
+        },
+        "open_note_attachment": {
           "visibility": [
             "app"
           ]

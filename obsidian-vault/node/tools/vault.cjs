@@ -3,7 +3,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { pathToFileURL } = require('node:url');
 const { detectObsidianCli } = require('../obsidian-cli.cjs');
+const { POWERPOINT_EXTENSIONS, relativeAttachmentTarget } = require('../lib/attachments.cjs');
 const {
   companionFolder,
   companionRoot,
@@ -138,6 +140,28 @@ const handlers = {
       ...(workbench && activeVault ? { rootListing: await listVaultDirectory(activeVault.path, '', 1, '.md') } : {}),
       summary,
     };
+  },
+
+  async open_note_attachment(params = {}) {
+    const { vault } = resolveVault(params);
+    const { abs, rel } = relativeAttachmentTarget(vault.path, params.path);
+    const ext = path.extname(rel).toLowerCase();
+    if (ext === '.canvas' || ext === '.base') return handlers.open_in_obsidian({ ...params, path: rel });
+    const powerpoint = process.platform === 'darwin' && POWERPOINT_EXTENSIONS.has(ext);
+    try {
+      if (process.platform === 'darwin') {
+        const args = powerpoint ? ['-b', 'com.microsoft.Powerpoint', abs] : [abs];
+        await execFileAsync('/usr/bin/open', args, { timeout: 5000 });
+      } else if (process.platform === 'win32') {
+        await execFileAsync('rundll32.exe', ['url.dll,FileProtocolHandler', pathToFileURL(abs).href], { timeout: 5000 });
+      } else {
+        await execFileAsync('xdg-open', [abs], { timeout: 5000 });
+      }
+    } catch {
+      throw makeError(powerpoint ? 'POWERPOINT_OPEN_FAILED' : 'ATTACHMENT_OPEN_FAILED',
+        powerpoint ? '无法在知识库所在电脑用 Microsoft PowerPoint 打开附件。' : '无法在知识库所在电脑打开附件。');
+    }
+    return { launchRequested: true, path: rel };
   },
 
   async open_in_obsidian(params = {}) {

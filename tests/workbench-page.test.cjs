@@ -7,6 +7,7 @@ const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { createInterface } = require('node:readline');
 const { once } = require('node:events');
 const { test } = require('node:test');
@@ -54,7 +55,7 @@ export class LocalWorkbench {
 }
 `;
 
-async function openInChrome(t, chrome, prepare, pageScript = '') {
+async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload = '') {
   const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-page-'));
   t.after(() => fs.rm(fixture, { recursive: true, force: true }));
   const vault = path.join(fixture, 'vault');
@@ -63,7 +64,13 @@ async function openInChrome(t, chrome, prepare, pageScript = '') {
   const home = path.join(fixture, 'home');
   await fs.mkdir(home);
 
-  const child = spawn(process.execPath, [worker], {
+  const nodeOptions = [];
+  if (workerPreload) {
+    const preloadPath = path.join(fixture, 'preload.cjs');
+    await fs.writeFile(preloadPath, workerPreload);
+    nodeOptions.push('--require', preloadPath);
+  }
+  const child = spawn(process.execPath, [...nodeOptions, worker], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_STATE_HOME: home },
   });
@@ -188,6 +195,78 @@ test('a note whose changes can be marked shows them and is not marked as seen', 
   assert.equal(page.shown, true, 'the change pill is visible');
   assert.match(page.label, /Helper/);
   assert.ok(!page.calls.includes('mark_changes_seen'), page.calls.join(','));
+});
+
+test('attachment wikilinks and Markdown file links open on the vault computer', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const name = '麒麟100-MemoryService-架构图.pptx';
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.mkdir(path.join(vault, 'Attachments'));
+    await fs.writeFile(path.join(vault, 'Attachments', name), '');
+    await fs.writeFile(path.join(vault, 'Attachments', '图 纸.sketch'), '');
+    await fs.writeFile(path.join(vault, 'Plan.md'), '> 可编辑源文件：[[' + name + ']]\n\n[设计文件](Attachments/图%20纸.sketch)\n\n[[Other]]');
+    await fs.writeFile(path.join(vault, 'Other.md'), 'Other note body');
+    await fs.writeFile(path.join(path.dirname(vault), 'outside.pptx'), '');
+    await fs.writeFile(path.join(vault, 'start.command'), '');
+    const { links } = await rpc('resolve_links', { from: 'Plan.md', targets: [name, '图 纸.sketch', 'Other', '../outside.pptx', 'Missing.pptx'] });
+    assert.deepEqual(links.map(({ path, attachment }) => [path, attachment]), [
+      ['Attachments/' + name, true], ['Attachments/图 纸.sketch', true], ['Other.md', undefined], [null, true], [null, true],
+    ]);
+    const uri = pathToFileURL(path.join(await fs.realpath(vault), 'Attachments', '图 纸.sketch')).href;
+    const markdown = await rpc('resolve_links', { from: 'Plan.md', markdown: true, targets: [uri, 'Other.md'] });
+    assert.deepEqual(markdown.links.map(({ path, attachment }) => [path, attachment]), [
+      ['Attachments/图 纸.sketch', true], ['Other.md', false],
+    ]);
+    await assert.rejects(rpc('resolve_links', { markdown: true, targets: [pathToFileURL(path.join(path.dirname(vault), 'outside.pptx')).href] }), { errorCode: 'PATH_OUTSIDE_VAULT' });
+    await assert.rejects(rpc('open_note_attachment', { path: '../outside.pptx' }), { errorCode: 'PATH_OUTSIDE_VAULT' });
+    await assert.rejects(rpc('open_note_attachment', { path: 'Missing.pptx' }), { errorCode: 'NOTE_NOT_FOUND' });
+    await assert.rejects(rpc('open_note_attachment', { path: 'start.command' }), { errorCode: 'ATTACHMENT_LAUNCHER' });
+    if (process.platform !== 'win32') {
+      await fs.symlink(path.join(path.dirname(vault), 'outside.pptx'), path.join(vault, 'symlink.pptx'));
+      await assert.rejects(rpc('open_note_attachment', { path: 'symlink.pptx' }), { errorCode: 'SYMLINK_FORBIDDEN' });
+    }
+  }, `
+    let clicked = false;
+    const timer = setInterval(() => {
+      if (clicked) {
+        if (!document.querySelector('#status').textContent.includes('.pptx')) return;
+        document.body.dataset.powerpointOpened = 'yes';
+        const file = [...document.querySelectorAll('#doc .cm-atomic-link')].find((node) => node.textContent === '设计文件');
+        if (!file) return;
+        const rect = file.getBoundingClientRect();
+        if (!rect.width) return;
+        clearInterval(timer);
+        file.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: rect.right - 2, clientY: rect.top + rect.height / 2 }));
+        return;
+      }
+      const link = document.querySelector('#doc .cm-atomic-wiki-link-resolved[data-wiki-link-target$=".pptx"]');
+      if (!link) return;
+      clicked = true;
+      link.click();
+    }, 30);
+  `, `
+    const assert = require('node:assert/strict');
+    const path = require('node:path');
+    const { pathToFileURL } = require('node:url');
+    const attachment = path.join(__dirname, 'vault', 'Attachments', ${JSON.stringify(name)});
+    const sketch = path.join(__dirname, 'vault', 'Attachments', '图 纸.sketch');
+    require('node:child_process').execFile = (command, args, options, callback) => {
+      const target = args.at(-1);
+      const isSketch = target === sketch || target === pathToFileURL(sketch).href;
+      if (process.platform === 'darwin') {
+        assert.equal(command, '/usr/bin/open');
+        assert.deepEqual(args, isSketch ? [sketch] : ['-b', 'com.microsoft.Powerpoint', attachment]);
+      } else if (process.platform === 'win32') {
+        assert.deepEqual([command, ...args], ['rundll32.exe', 'url.dll,FileProtocolHandler', pathToFileURL(isSketch ? sketch : attachment).href]);
+      } else {
+        assert.deepEqual([command, ...args], ['xdg-open', isSketch ? sketch : attachment]);
+      }
+      callback(null, '', '');
+    };
+  `);
+  await page.waitFor(/data-powerpoint-opened="yes"/);
+  await page.waitFor(/Sent an open request to the vault computer for Attachments\/图 纸\.sketch/);
+  assert.equal(page.calls.filter((tool) => tool === 'open_note_attachment').length, 2);
+  assert.equal(page.calls.filter((tool) => tool === 'open_note_editor').length, 1, 'the attachment click does not replace the open note');
 });
 
 test('workbench renders local images in all three views and retries a failed table image', { skip: !chrome && 'no Chrome found' }, async (t) => {
@@ -337,14 +416,14 @@ test('open notes refresh table cells and local images after an agent edit', { sk
   await page.waitFor(/data-after-definition-edit="loaded"/);
 });
 
-test('dragging image handles saves just the selected image widths in Markdown', { skip: !chrome && 'no Chrome found' }, async (t) => {
+test('resizing images keeps loaded previews and saves only the selected widths', { skip: !chrome && 'no Chrome found' }, async (t) => {
   let notePath;
   const initial = [
     'Before ![[diagram.svg|Caption|120]] ![Other](diagram.svg) after',
     '',
     '|   Label | Diagram   |',
     '|   ---:  | :---:     |',
-    '|   Keep  | ![Ref][]  |',
+    '|   Keep  | ![Ref][] ![Cell peer](diagram.svg)  |',
     '',
     '[Ref]: diagram.svg',
   ].join('\n');
@@ -357,10 +436,11 @@ test('dragging image handles saves just the selected image widths in Markdown', 
     };
   }, `
     const image = (alt) => Array.from(document.querySelectorAll('#doc img')).find((candidate) => candidate.alt === alt);
-    const centered = (img, container) => {
-      const photo = img.getBoundingClientRect();
-      const frame = img.closest(container).getBoundingClientRect();
-      return Math.abs((photo.left - frame.left) - (frame.right - photo.right)) < 2;
+    const centered = (first, container, last = first) => {
+      const frame = first.closest(container).getBoundingClientRect();
+      const left = first.getBoundingClientRect().left;
+      const right = last.getBoundingClientRect().right;
+      return Math.abs((left - frame.left) - (frame.right - right)) < 2;
     };
     const drag = (img, delta, finish) => {
       const handle = img?.parentElement.querySelector('.note-image-resize:not([hidden])');
@@ -375,26 +455,38 @@ test('dragging image handles saves just the selected image widths in Markdown', 
       send(finish, 100 + delta);
       return preview;
     };
+    const resizeAgain = (img) => {
+      const handle = img.parentElement.querySelector('.note-image-resize:not([hidden])');
+      handle?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    };
+    const kept = (img) => img === image(img.alt) && img.naturalWidth === 80;
     const timer = setInterval(() => {
       const caption = image('Caption');
       const ref = image('Ref');
-      if (!document.body.dataset.resizeCanceled && caption?.naturalWidth) {
+      const other = image('Other');
+      const cellPeer = image('Cell peer');
+      if (!document.body.dataset.resizeCanceled && [caption, ref, other, cellPeer].every((img) => img?.naturalWidth)) {
         if (drag(caption, -20, 'pointercancel') !== 100) return;
         document.body.dataset.resizeCanceled = caption.width === 120 ? 'yes' : 'no';
         drag(caption, 35, 'pointerup');
-      } else if (!document.body.dataset.bodyResize && caption?.width === 155 && ref?.naturalWidth) {
-        document.body.dataset.bodyResize = 'yes';
+        document.body.dataset.bodyReused = kept(caption) && kept(other) && caption.width === 155 ? 'yes' : 'no';
+        if (document.body.dataset.bodyReused === 'yes') resizeAgain(caption);
+      } else if (!document.body.dataset.tableReused && caption?.width === 171 && ref?.naturalWidth) {
         drag(ref, 136, 'pointerup');
-      } else if (document.body.dataset.bodyResize && ref?.width === 216 && ref.height === 216 && image('Other')?.width === 80 &&
-          centered(caption, '.cm-atomic-image') && centered(ref, '.cm-atomic-table-cell-preview')) {
+        document.body.dataset.tableReused = kept(ref) && kept(cellPeer) && ref.width === 216 ? 'yes' : 'no';
+        if (document.body.dataset.tableReused === 'yes') resizeAgain(ref);
+      } else if (document.body.dataset.tableReused === 'yes' && ref?.width === 232 && ref.height === 232 && other?.width === 80 &&
+          centered(caption, '.cm-atomic-image') && centered(ref, '.cm-atomic-table-cell-preview', cellPeer)) {
         document.body.dataset.tableResize = 'yes';
         clearInterval(timer);
       }
     }, 80);
   `);
   await page.waitFor(/data-resize-canceled="yes"/);
+  await page.waitFor(/data-body-reused="yes"/);
+  await page.waitFor(/data-table-reused="yes"/);
   await page.waitFor(/data-table-resize="yes"/);
-  const expected = initial.replace('Caption|120', 'Caption|155').replace('![Ref][]', '![Ref\\|216][Ref]');
+  const expected = initial.replace('Caption|120', 'Caption|171').replace('![Ref][]', '![Ref\\|232][Ref]');
   const deadline = Date.now() + 8000;
   let saved = await fs.readFile(notePath, 'utf8');
   while (saved !== expected && Date.now() < deadline) {
@@ -402,6 +494,7 @@ test('dragging image handles saves just the selected image widths in Markdown', 
     saved = await fs.readFile(notePath, 'utf8');
   }
   assert.equal(saved, expected);
+  assert.equal(page.calls.filter((tool) => tool === 'read_note_image').length, 4, 'each image was fetched only on initial load');
 });
 
 test('changes that cannot be marked are announced, not silently marked as seen', { skip: !chrome && 'no Chrome found' }, async (t) => {

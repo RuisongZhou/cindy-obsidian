@@ -60,17 +60,28 @@ function refreshCellPreview(cell, view) {
     const key = refs.length ? JSON.stringify([raw, refs]) : undefined;
     if (cellImageRefs.get(cell) === key) return;
     cellImageRefs.set(cell, key);
-    cell.querySelector(':scope > .cm-atomic-table-cell-preview')?.remove();
+    let preview = cell.querySelector(':scope > .cm-atomic-table-cell-preview');
     if (!refs.length) {
+        preview?.remove();
         delete cell.dataset.hasImage;
         return;
     }
     cell.dataset.hasImage = 'true';
-    const preview = document.createElement('div');
-    preview.className = 'cm-atomic-table-cell-preview';
-    preview.contentEditable = 'false';
-    preview.append(...refs.map((ref) => renderer.render(ref, (width) => resizeTableImage(cell, view, renderer, raw, ref, width))));
-    cell.append(preview);
+    if (!preview) {
+        preview = document.createElement('div');
+        preview.className = 'cm-atomic-table-cell-preview';
+        preview.contentEditable = 'false';
+        cell.append(preview);
+    }
+    refs.forEach((ref, index) => {
+        const current = preview.children[index];
+        const resize = (width) => resizeTableImage(cell, view, renderer, raw, ref, width);
+        if (current && renderer.update(current, ref, resize)) return;
+        const next = renderer.render(ref, resize);
+        if (current) current.replaceWith(next);
+        else preview.append(next);
+    });
+    while (preview.children.length > refs.length) preview.lastElementChild.remove();
 }
 `);
         contents = replaceEditorSource(contents, /refreshCellPreview\(cell\);/g, 'refreshCellPreview(cell, view);');

@@ -363,7 +363,10 @@
       "description": "Workbench only: read the full text of a note (including frontmatter) and its modification time for editing in the workbench. Notes over 1 MB are refused. Models should use read_note."
     },
     "resolve_links": {
-      "description": "Workbench only: tell which note each [[wiki link]] written in a note points to, so the editor can tell working links from missing ones. Models should use read_note or graph_links."
+      "description": "Workbench only: resolve [[wiki links]] to notes or supported vault attachments. Models should use read_note or graph_links."
+    },
+    "open_note_attachment": {
+      "description": "Workbench only: open a linked vault attachment on the vault computer in response to a click."
     },
     "save_note_source": {
       "description": "Workbench only: save the full text a user edited in the workbench editor back to an existing note, byte for byte. It requires the modification time from the read and refuses to save if the note changed meanwhile. Models should use write_note or replace_in_note."
