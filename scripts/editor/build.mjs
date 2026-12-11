@@ -11,6 +11,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const vault = join(here, '..', '..', 'obsidian-vault');
 const pagePath = join(vault, 'ui', 'page.html');
 const mermaidVendorPath = join(vault, 'ui', 'mermaid-vendor.js');
+const markdownParserPath = join(vault, 'node', 'lib', 'markdown-parser.cjs');
 const noticesPath = join(vault, 'THIRD_PARTY_NOTICES.md');
 const checkOnly = process.argv.includes('--check');
 
@@ -41,6 +42,8 @@ const workbenchEditorAdapter = {
           "const MARK_WRAP_CLASSES = [\n    'cm-atomic-table-code-wrap',");
         contents = replaceEditorSource(contents, /if \(s\.endsWith\('\|'\)\)/,
           "if (/(?<!\\\\)(?:\\\\\\\\)*\\|$/.test(s))");
+        contents = replaceEditorSource(contents, /\.replace\(\/\(\?<!\\\\\)\\\|\/g, '\\\\\|'\)/,
+          ".replace(/(?<!\\\\)((?:\\\\\\\\)*)\\|/g, '$1\\\\|')");
         contents = replaceEditorSource(contents, /\.replace\(\/\\s\+\/g, ' '\)\.trim\(\)/,
           ".replace(/\\r\\n?|\\n/g, ' ').trim()");
         contents = replaceEditorSource(contents, /\.replace\(\/\\s\+\/g, ' '\)\n\s+\.trim\(\)/,
@@ -186,9 +189,16 @@ function refreshCellPreview(cell, view) {
         contents = replaceEditorSource(contents, /(?=        \.\.\.\(config\.onLinkClick)/,
           '        ...(config.images ? [tableImagesFacet.of(config.images)] : []),\n        ...(config.renderInline ? [tableTextFacet.of(config.renderInline)] : []),\n');
       } else {
-        // An image embed is handled by the image widget, including embeds with a width.
-        contents = replaceEditorSource(contents, /if \(link.label \|\|/, 'if (this.config.ignoreLink?.(link, this.view.state.doc) || link.label ||');
-        contents = replaceEditorSource(contents, /if \(!isSingleLineRange\(state, link.from, link.to\)\)/, 'if (config.ignoreLink?.(link, state.doc) || !isSingleLineRange(state, link.from, link.to))');
+        // An image embed or math expression is handled by its own widget (including Backspace & completions).
+        contents = replaceEditorSource(contents, /if \(link.label \|\|/, 'if (this.config.ignoreLink?.(link, this.view.state) || link.label ||');
+        contents = replaceEditorSource(contents, /if \(!isSingleLineRange\(state, link.from, link.to\)\)/, 'if (config.ignoreLink?.(link, state) || !isSingleLineRange(state, link.from, link.to))');
+        contents = replaceEditorSource(contents, /wikiLinkEditKeymap\(\)/g, 'wikiLinkEditKeymap(config)');
+        contents = replaceEditorSource(contents, /function wikiLinkEditKeymap\(config\) \{/, 'function wikiLinkEditKeymap(config) {');
+        contents = replaceEditorSource(contents, /run: revealWikiLinkBeforeCursor,/, 'run: (view) => revealWikiLinkBeforeCursor(view, config),');
+        contents = replaceEditorSource(contents, /function revealWikiLinkBeforeCursor\(view\) \{/, 'function revealWikiLinkBeforeCursor(view, config) {');
+        contents = replaceEditorSource(contents, /if \(!link \|\| link\.label\)/, 'if (!link || link.label || config?.ignoreLink?.(link, view.state))');
+        contents = replaceEditorSource(contents, /if \(!match \|\| \(match\.from === match\.to && !context\.explicit\)\)\s*return null;/,
+          'if (!match || (match.from === match.to && !context.explicit) || config.ignoreLink?.({ from: match.from, to: match.to }, context.state))\n        return null;');
       }
       return { contents };
     });
@@ -246,6 +256,24 @@ const mermaidResult = await build({
   plugins: [mermaidModule],
 });
 
+// Build the Node.js CommonMark+GFM+LaTeX AST parser bundle so backend structure scanning
+// shares the exact same @lezer/markdown + GFM + mathSyntax parser as the live editor with
+// zero runtime node_modules dependencies in obsidian-vault/node/.
+const markdownParserResult = await build({
+  absWorkingDir: here,
+  entryPoints: [join(here, 'src', 'markdown-parser-node.js')],
+  bundle: true,
+  write: false,
+  minify: true,
+  format: 'cjs',
+  platform: 'node',
+  target: 'node18',
+  legalComments: 'eof',
+  charset: 'utf8',
+  metafile: true,
+  logLevel: 'warning',
+});
+
 // The remote host sends this HTML in JSON. Single-quoted JS literals
 // save the extra escaping required for double-quoted ones.
 let { code: script } = await minify(result.outputFiles[0].text, {
@@ -276,11 +304,17 @@ const collectPackages = (metafile) => {
 };
 const editorPackages = collectPackages(result.metafile);
 collectPackages(mermaidResult.metafile);
+collectPackages(markdownParserResult.metafile);
 if ([...editorPackages].some((name) => /^react(-dom)?$/.test(name))) throw new Error('React must not be part of the bundle');
 if (editorPackages.has('@mermaid-js/tiny')) throw new Error('Mermaid must not be bundled into the core note editor');
 
 const editorCss = readFileSync(join(here, 'node_modules', '@atomic-editor', 'editor', 'dist', 'styles', 'inline-preview.css'), 'utf8');
-const { code: css } = await transform(editorCss, { loader: 'css', minify: true });
+// Strip Temml's relative Temml.woff2 @font-face (missing in single-file page.html / strict CSP)
+// and let MathML use the system math font stack cleanly.
+const temmlCss = readFileSync(join(here, 'node_modules', 'temml', 'dist', 'Temml-Local.css'), 'utf8')
+  .replace(/@font-face\s*\{[\s\S]*?Temml\.woff2[\s\S]*?\}\s*/g, '')
+  .replace(/font-family:\s*["']?Temml["']?\s*;/g, 'font-family: inherit;');
+const { code: css } = await transform(editorCss + '\n' + temmlCss, { loader: 'css', minify: true });
 if (/<\/style/i.test(css)) throw new Error('the editor styles contain a style end tag');
 
 const banner = '/* Built from scripts/editor. See THIRD_PARTY_NOTICES.md. */';
@@ -304,6 +338,9 @@ if (resourceBytes > 4 * 1024 * 1024 - 64 * 1024) {
 const mermaidVendor = `${banner}\n${mermaidResult.outputFiles[0].text}`;
 const mermaidVendorBuffer = Buffer.from(mermaidVendor, 'utf8');
 const mermaidVendorSha256 = createHash('sha256').update(mermaidVendorBuffer).digest('hex');
+const markdownParserBundle = `${banner}\n${markdownParserResult.outputFiles[0].text}`;
+const markdownParserBuffer = Buffer.from(markdownParserBundle, 'utf8');
+const markdownParserSha256 = createHash('sha256').update(markdownParserBuffer).digest('hex');
 
 // Package list for the notices file.
 const rows = [];
@@ -320,11 +357,13 @@ for (const [name, dir] of [...packages].sort(([a], [b]) => a.localeCompare(b))) 
 }
 const section = [
   '<!-- editor-notices:start -->',
-  '## 笔记编辑器与 Mermaid 渲染',
+  '## 笔记编辑器、Markdown 预览、LaTeX 与 Mermaid 渲染',
   '',
-  '笔记的实时预览编辑器由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor)（Obsidian 风格的实时预览）和 [CodeMirror 6](https://codemirror.net/) 组成。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`cd scripts/editor && npm ci --ignore-scripts && npm run build`。',
+  '笔记的实时预览编辑器、工作台 Markdown 预览（日记、伙伴回复、只读页与表格单元格）均基于同一套 [@lezer/markdown](https://github.com/lezer-parser/markdown) + GFM + LaTeX 语法扩展，由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor) 与 [CodeMirror 6](https://codemirror.net/) 驱动；正文、表格单元格与 Markdown 预览中的 LaTeX 公式由 [Temml](https://temml.org/) 渲染为浏览器原生 MathML。所有页面预览均禁止原始 HTML 直通并经白名单过滤。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`npm --prefix scripts/editor ci --ignore-scripts && npm --prefix scripts/editor run build`。',
   '',
   `本机侧栏工作台按需加载独立打包的 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器（\`ui/mermaid-vendor.js\`，SHA-256: \`${mermaidVendorSha256}\`），不再内联进单文件 \`ui/page.html\`。`,
+  '',
+  `后端笔记结构扫描器复用了同一套 \`@lezer/markdown\` + GFM + LaTeX 语法扩展，打包为无外部依赖的单文件 \`node/lib/markdown-parser.cjs\`（SHA-256: \`${markdownParserSha256}\`）。`,
   '',
   '编辑器与侧栏 Mermaid 模块的依赖：',
   '',
@@ -359,12 +398,14 @@ if (checkOnly) {
   };
   verify(pagePath, page);
   verify(mermaidVendorPath, mermaidVendorBuffer);
+  verify(markdownParserPath, markdownParserBuffer);
   verify(noticesPath, notices);
   await import('../build-local-workbench.mjs');
 } else {
   writeFileSync(pagePath, page);
   writeFileSync(mermaidVendorPath, mermaidVendorBuffer);
+  writeFileSync(markdownParserPath, markdownParserBuffer);
   writeFileSync(noticesPath, notices);
   await import('../build-local-workbench.mjs');
-  console.log(`built note editor: ${(script.length / 1024).toFixed(0)} KB script, ${(css.length / 1024).toFixed(0)} KB styles, ${(mermaidVendorBuffer.length / 1024).toFixed(0)} KB mermaid-vendor, ${(Buffer.byteLength(page) / 1024).toFixed(0)} KB page.html (${(resourceBytes / 1024).toFixed(0)} KB JSON), ${packages.size} packages`);
+  console.log(`built note editor: ${(script.length / 1024).toFixed(0)} KB script, ${(css.length / 1024).toFixed(0)} KB styles, ${(mermaidVendorBuffer.length / 1024).toFixed(0)} KB mermaid-vendor, ${(markdownParserBuffer.length / 1024).toFixed(0)} KB markdown-parser, ${(Buffer.byteLength(page) / 1024).toFixed(0)} KB page.html (${(resourceBytes / 1024).toFixed(0)} KB JSON), ${packages.size} packages`);
 }

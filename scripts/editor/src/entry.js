@@ -33,7 +33,10 @@ import {
   wikiLinks,
 } from '@atomic-editor/editor';
 import { mermaidEditor } from './mermaid-editor.js';
+import { isPosInMath, mathEditor, mathSyntax } from './math-editor.js';
 export { createMermaidPreview, isMermaidFence, setMermaidLabels, setMermaidLoader, setMermaidTheme } from './mermaid.js';
+export { matchInlineMathAt, renderMath, splitTableRow, unescapeTableMath } from './math.js';
+export { extractMarkdownReferences, parseMarkdownImageRefs, renderMarkdownHtml, renderMarkdownInlineHtml } from './markdown-render.js';
 export { tableBreakAt } from './table-inline.js';
 
 // Syntax highlighters for fenced code blocks (uses bundled Lezer parsers + lightweight stream grammars).
@@ -589,6 +592,34 @@ function create(options) {
   let inFlight = null;
   let lastEditAt = 0;
 
+  const inputContainsDoubleDollar = (input) => {
+    const CHUNK = 65536;
+    let prevDollar = false;
+    for (let pos = 0; pos < input.length; pos += CHUNK) {
+      const chunk = input.read(pos, Math.min(input.length, pos + CHUNK));
+      if (!chunk) continue;
+      if (prevDollar && chunk.charCodeAt(0) === 36) return true;
+      if (chunk.includes('$$')) return true;
+      prevDollar = chunk.charCodeAt(chunk.length - 1) === 36;
+    }
+    return false;
+  };
+  const mdSupport = markdown({
+    base: markdownLanguage,
+    codeLanguages: resolveCodeLanguage,
+    defaultCodeLanguage: plainCodeLanguage,
+    extensions: [frontmatterSyntax, mathSyntax, obsidianSyntax, highlightMarkdown],
+  });
+  const origCreateParse = mdSupport.language.parser.createParse.bind(mdSupport.language.parser);
+  mdSupport.language.parser.createParse = (input, fragments, ranges) => {
+    // MathBlock looks ahead across blocks for closing `$$`; drop reused fragments whenever the
+    // document contains `$$` so inserting/deleting a distant `$$` never leaves stale AST nodes.
+    if (fragments.length > 0 && inputContainsDoubleDollar(input)) {
+      return origCreateParse(input, [], ranges);
+    }
+    return origCreateParse(input, fragments, ranges);
+  };
+
   const view = new EditorView({
     parent,
     state: EditorState.create({
@@ -605,14 +636,10 @@ function create(options) {
         extendEmphasisPair,
         autoCloseCodeFence,
         EditorView.lineWrapping,
-        markdown({
-          base: markdownLanguage,
-          codeLanguages: resolveCodeLanguage,
-          defaultCodeLanguage: plainCodeLanguage,
-          extensions: [frontmatterSyntax, obsidianSyntax, highlightMarkdown],
-        }),
+        mdSupport,
         frontmatterLook,
         obsidianLook,
+        mathEditor(),
         mermaidEditor(labels.mermaid),
         ...(images ? [imagePreview.of(images), pictures] : []),
         markdownLanguage.data.of({ closeBrackets: { brackets: ['(', '[', '{', "'", '"', '*', '_', '`'] } }),
@@ -635,9 +662,10 @@ function create(options) {
         inlinePreview({ onLinkClick }),
         wikiLinks({
           ...wiki,
-          ignoreLink: (link, doc) => {
-            if (link.from < 1 || doc.sliceString(link.from - 1, link.from) !== '!') return false;
-            return wikiPicture.test(doc.sliceString(link.from - 1, link.to));
+          ignoreLink: (link, state) => {
+            if (isPosInMath(state, link.from)) return true;
+            if (link.from < 1 || state.doc.sliceString(link.from - 1, link.from) !== '!') return false;
+            return wikiPicture.test(state.doc.sliceString(link.from - 1, link.to));
           },
         }),
         changeLayer,

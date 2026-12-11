@@ -257,6 +257,7 @@ const handlers = {
       mtime: stat.mtime.toISOString(),
       mtimeMs: stat.mtimeMs,
       size: stat.size,
+      bodyOffset: meta.rawBlock.length,
       selectedHeading,
       selectedHeadingPath: scope.type === 'heading' ? scope.path : undefined,
       selectedBlock: scope.type === 'block' ? scope.id : undefined,

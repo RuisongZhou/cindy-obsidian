@@ -1,55 +1,13 @@
 # 第三方组件
 
-## markdown-it 15.0.3
-
-工作台页面（`ui/page.html`）内联了 [markdown-it](https://github.com/markdown-it/markdown-it) 的浏览器版本，用来把笔记的 Markdown 渲染成页面内容。页面不能从外部地址加载脚本，所以直接内联。
-
-- 许可：MIT
-- 来源：npm 包 `markdown-it@15.0.3`，完整性 `sha512-+Az7Ojz3iRGu8KYMvJ6xVhvrxP3eE+vEtJX75Ow88XBpcQNV/0lGX5ZynIIBftREo4DC2jsveAMDaeltmm8QvQ==`（与 npm 登记值一致）
-- 内联的文件：包内 `dist/browser/markdown-it.umd.min.js`，SHA-256 `391f2aa638e75e6c7859d0a5c5650ef0956722a45998f17e05b83bc655778e1e`。内联时去掉末尾的 source map 注释，并把 `<!--` 写成 `\x3C!--`，其余原样保留。
-- 页面里关闭了 HTML 直通（`html: false`），并对生成的 HTML 做白名单过滤后才放进页面。
-
-升级时在一个新的空目录里 `npm pack markdown-it@<版本>`，核对 `dist.integrity`，解压后执行：
-
-```sh
-python3 -I scripts/vendor_markdown_it.py <解压目录>/package/dist/browser/markdown-it.umd.min.js <文件 SHA-256> <版本>
-```
-
-同时更新本文件里的版本、完整性和哈希。
-
-### 许可全文
-
-```text
-Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin.
-
-Permission is hereby granted, free of charge, to any person
-obtaining a copy of this software and associated documentation
-files (the "Software"), to deal in the Software without
-restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-```
-
 <!-- editor-notices:start -->
-## 笔记编辑器与 Mermaid 渲染
+## 笔记编辑器、Markdown 预览、LaTeX 与 Mermaid 渲染
 
-笔记的实时预览编辑器由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor)（Obsidian 风格的实时预览）和 [CodeMirror 6](https://codemirror.net/) 组成。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`cd scripts/editor && npm ci --ignore-scripts && npm run build`。
+笔记的实时预览编辑器、工作台 Markdown 预览（日记、伙伴回复、只读页与表格单元格）均基于同一套 [@lezer/markdown](https://github.com/lezer-parser/markdown) + GFM + LaTeX 语法扩展，由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor) 与 [CodeMirror 6](https://codemirror.net/) 驱动；正文、表格单元格与 Markdown 预览中的 LaTeX 公式由 [Temml](https://temml.org/) 渲染为浏览器原生 MathML。所有页面预览均禁止原始 HTML 直通并经白名单过滤。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`npm --prefix scripts/editor ci --ignore-scripts && npm --prefix scripts/editor run build`。
 
 本机侧栏工作台按需加载独立打包的 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器（`ui/mermaid-vendor.js`，SHA-256: `c889d4c689a478835f8d8b88b9c5c0b035bc403af345eaa363e2895676beec23`），不再内联进单文件 `ui/page.html`。
+
+后端笔记结构扫描器复用了同一套 `@lezer/markdown` + GFM + LaTeX 语法扩展，打包为无外部依赖的单文件 `node/lib/markdown-parser.cjs`（SHA-256: `5dd215ad136fc6c5ac348be883242a6fe4f24a82169275514b1cc2b1a599e71c`）。
 
 编辑器与侧栏 Mermaid 模块的依赖：
 
@@ -77,6 +35,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 | @marijn/find-cluster-break | 1.0.4 | MIT |
 | @mermaid-js/tiny | 12.4.1 | MIT |
 | style-mod | 4.1.5 | MIT |
+| temml | 0.14.1 | MIT |
 | w3c-keyname | 2.2.8 | MIT |
 
 ### 许可全文
@@ -285,6 +244,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+```
+
+适用于：temml
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2020 Ron Kok
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 适用于：w3c-keyname

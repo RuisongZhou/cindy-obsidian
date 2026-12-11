@@ -127,7 +127,7 @@ const handlers = {
           nextBody = modifyBodyUnderHeading(parsed.body, String(params.heading), formattedLine, 'append-heading');
         } else {
           const struct = scanMarkdownStructure(parsed.body);
-          const safeBody = struct.unclosedFence ? parsed.body + eol + '```' : parsed.body;
+          const safeBody = struct.unclosedFence ? parsed.body + eol + (struct.unclosedFenceCloser || '```') : parsed.body;
           const trimmed = safeBody.replace(/(\r?\n)+$/, '');
           nextBody = (trimmed ? trimmed + eol + eol : '') + formattedLine + eol;
         }

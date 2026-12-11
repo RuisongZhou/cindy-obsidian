@@ -728,9 +728,9 @@ test('the sidebar has a single Obsidian entry and both pages come from one sourc
     assert.equal(data.mainView.title, data.name, relFile);
   }
 
-  // The native page, mermaid-vendor.js, and THIRD_PARTY_NOTICES are verified against the editor build.
+  // The native page, mermaid-vendor.js, markdown-parser.cjs, and THIRD_PARTY_NOTICES are verified against the editor build.
   execFileSync(process.execPath, [path.join(__dirname, '../scripts/build-local-workbench.mjs'), '--check']);
-  // Always validate mermaid-vendor.js syntax and raw-byte SHA-256 even on a clean checkout without editor node_modules.
+  // Always validate bundled vendor artifacts syntax and raw-byte SHA-256 even on a clean checkout without editor node_modules.
   const mermaidVendorPath = path.join(root, 'ui/mermaid-vendor.js');
   execFileSync(process.execPath, ['--check', mermaidVendorPath]);
   const mermaidVendorBytes = await fs.readFile(mermaidVendorPath);
@@ -739,6 +739,15 @@ test('the sidebar has a single Obsidian entry and both pages come from one sourc
   assert.ok(recordedSha, 'THIRD_PARTY_NOTICES.md must record the SHA-256 of ui/mermaid-vendor.js');
   assert.equal(createHash('sha256').update(mermaidVendorBytes).digest('hex'), recordedSha, 'ui/mermaid-vendor.js SHA-256 mismatch');
   assert.ok(mermaidVendorBytes.length > 100 * 1024 && /\bexport\s*\{/.test(mermaidVendorBytes.toString('utf8')), 'mermaid-vendor.js must be a valid ESM bundle');
+  const markdownParserPath = path.join(root, 'node/lib/markdown-parser.cjs');
+  execFileSync(process.execPath, ['--check', markdownParserPath]);
+  const markdownParserBytes = await fs.readFile(markdownParserPath);
+  const recordedParserSha = /`node\/lib\/markdown-parser\.cjs`[^`\n]*SHA-256:\s*`([a-f0-9]{64})`/i.exec(notices)?.[1];
+  assert.ok(recordedParserSha, 'THIRD_PARTY_NOTICES.md must record the SHA-256 of node/lib/markdown-parser.cjs');
+  assert.equal(createHash('sha256').update(markdownParserBytes).digest('hex'), recordedParserSha, 'node/lib/markdown-parser.cjs SHA-256 mismatch');
+  const parserMod = require(markdownParserPath);
+  assert.equal(typeof parserMod.parseMarkdownTree, 'function');
+  assert.equal(typeof parserMod.stripCodeAndInlineMath, 'function');
   if (existsSync(path.join(__dirname, '../scripts/editor/node_modules')) || process.env.CI) {
     execFileSync(process.execPath, [path.join(__dirname, '../scripts/editor/build.mjs'), '--check']);
   }
@@ -1495,4 +1504,334 @@ test('the editor change layer keeps the same state while a note has no marks', a
   assert.equal(state.field(changeLayer).hunks.length, 1);
   state = state.update({ changes: { from: 0, insert: '>> ' } }).state;
   assert.deepEqual(state.field(changeLayer).hunks.map((hunk) => [hunk.from, hunk.to]), [[3, 8]]);
+});
+
+test('markdown metadata scanner and range edits handle LaTeX blocks, inline escapes, block IDs, and O(n) unclosed delimiters', async (t) => {
+  const { extractNoteMetadata, modifyBodyUnderHeading, replaceInBody, scanMarkdownStructure, selectNoteRange } = require('../obsidian-vault/node/lib/markdown.cjs');
+  const note = [
+    '# Real Heading',
+    '',
+    'Keep #real-tag and [[RealLink]] while ignoring $#fake-tag + [[FakeInline]]$ in math.',
+    'Also ignore escaped dollar math $x + \\$1 + [[FakeEscaped]]$ then [[RealAfterEscaped]].',
+    '',
+    '$$',
+    '# Not A Heading',
+    '\\text{#fake-block} + [[FakeBlock]]',
+    '$$',
+    '',
+    '> $$',
+    '> [[FakeQuoted]] #fake-quoted',
+    '> $$',
+    '',
+    '10. item',
+    '',
+    '    $$',
+    '    x [[FakeListContinuation]] #fake-list',
+    '    $$',
+    '',
+    'Price $5 #after-price [[AfterPrice]] to $10 stays intact.',
+  ].join('\n');
+  const meta = extractNoteMetadata(note);
+  assert.deepEqual(meta.headings.map((h) => h.text), ['Real Heading']);
+  assert.deepEqual(meta.tags.sort(), ['after-price', 'real-tag']);
+  assert.deepEqual(meta.wikilinks.map((w) => w.target).sort(), ['AfterPrice', 'RealAfterEscaped', 'RealLink']);
+
+  // P0 regression 1: single-line `$$x$$ tail` must never borrow a later `$$` and delete the next heading.
+  const adjacent = '# A\n$$x$$ tail\n# B\n- [ ] keep [[Keep]] #keep\n$$y$$\n# C\n';
+  const adjacentMeta = extractNoteMetadata(adjacent);
+  assert.deepEqual(adjacentMeta.headings.map((h) => h.text), ['A', 'B', 'C']);
+  assert.equal(adjacentMeta.tasks.total, 1);
+  assert.deepEqual(adjacentMeta.tags, ['keep']);
+  assert.deepEqual(adjacentMeta.wikilinks.map((w) => w.target), ['Keep']);
+  const replacedSection = modifyBodyUnderHeading(adjacent, 'A', 'new', 'replace-section');
+  assert.equal(replacedSection, '# A\n\nnew\n\n# B\n- [ ] keep [[Keep]] #keep\n$$y$$\n# C\n');
+  const replacedHeading = replaceInBody(adjacent, { heading: 'A', find: 'tail', replace: 'TAIL' }, '\n');
+  assert.equal(replacedHeading.body, '# A\n$$x$$ TAIL\n# B\n- [ ] keep [[Keep]] #keep\n$$y$$\n# C\n');
+
+  // P0 regression 2: unclosed list-continuation `  $$` (directly, after lazy paragraph continuation,
+  // after child blockquote/fence, empty ordered markers, cross-container/link-ref Setext, top-level
+  // closed `$$` interrupting a list paragraph, or full-width space U+3000 before `$$`) must never cross
+  // `# B` to borrow a later `$$` in real worker writes or scoped replaces.
+  const tailFromB = '# B\nkeep\n\n$$\ny\n$$\n# C\n';
+  const listContCases = [
+    ['ListMath.md', '# A\n- item\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListLazyParaMath.md', '# A\n- item\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListLazyQuoteMath.md', '# A\n- item\n  > child\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListQuoteMath.md', '# A\n- item\n\n  > child\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListFenceMath.md', '# A\n- item\n\n  ~~~js\n  let x = 1\n  ~~~\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListQuoteBlankMath.md', '# A\n> - item\n>\n>   $$\n>   x\n>\n' + tailFromB, 'item'],
+    ['ListNestedMixedMath.md', '# A\n- item\n  - sub\n\n    > child\n\n    ```js\n    const k = 1\n    ```\n\n    $$\n    x\n\n' + tailFromB, 'item'],
+    ['ListEmptyOrdMath.md', '# A\n- item\n  1.\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListEmptyOrdSiblingMath.md', '# A\n- item\n1.\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListCrossQuoteSetextMath.md', '# A\n- > item\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListLinkRefSetextMath.md', '# A\n- [id]: url\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'url'],
+    ['ListLinkRefMultiSetextMath.md', '# A\n- [id]:\n  url\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'url'],
+    ['ListLinkRefInvalid.md', '# A\n- [id]:\ncontinued with words\n\n  $$\n  x\n\n' + tailFromB, 'continued'],
+    ['ListLinkRefMultiTitle.md', '# A\n- [id]: url "multi\n  line"\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'continued'],
+    ['HtmlDivMath.md', '# A\n<div>\n$$\n</div>\n\n' + tailFromB, null],
+    ['HtmlCommentMath.md', '# A\n<!--\n$$\n-->\n\n' + tailFromB, null],
+    ['HtmlSourceAfterPara.md', '# A\np\n<source>\n$$\n\n' + tailFromB, null],
+    ['HtmlSearchAfterPara.md', '# A\np\n<search>\n$$\n\n' + tailFromB, null],
+    ['HtmlDivNbsp.md', '# A\np\n<div\u00a0class=x>\n$$\n\n' + tailFromB, null],
+    ['HtmlSourceNbsp.md', '# A\np\n<source\u00a0src=x>\n$$\n\n' + tailFromB, null],
+    ['HtmlSearchNbsp.md', '# A\np\n<search\u00a0id=x>\n$$\n\n' + tailFromB, null],
+    ['ListU2028Math.md', '# A\n- before\u2028after\n\n  $$\n  x\n\n' + tailFromB, 'before'],
+    ['ListU2029Math.md', '# A\n- before\u2029after\n\n  $$\n  x\n\n' + tailFromB, 'before'],
+    ['RefTitlePipeNotTable.md', '# A\n- [id]: /u "title\n  A | B\n  not-sep\n  end"\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'continued'],
+    ['ListShortRowLazy.md', '# A\n- A | B\n  --- | ---\n  row\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'row'],
+    ['ListPipeRowLazy.md', '# A\n- A | B\n  --- | ---\n  r1 | r2\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'r1'],
+    ['QuoteTableOrd1.md', '# A\n> A | B\n> ---|---\n> row\n1. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['QuoteClosedMathOrd2.md', '# A\n> $$\n> z\n> $$\n2. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['QuoteSingleMathOrd2.md', '# A\n> $$z$$\n2. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['QuoteCodeOrd2.md', '# A\n> ```\n> code\n> ```\n2. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['Zero01ParaMath.md', '# A\n- item\n01. more\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['Zero001ParenMath.md', '# A\n- item\n001) more\n\n    $$\n    x\n\n' + tailFromB, 'item'],
+    ['Plain1IndentedMath.md', '# A\n- item\n1. more\n\n   $$\n   x\n\n' + tailFromB, 'more'],
+    ['ListTopMathInterrupt.md', '# A\n- item\n$$\n\nx\n$$\n' + tailFromB, 'item'],
+    ['FullwidthSpaceMath.md', '# A\n\u3000$$\n' + tailFromB, null],
+    ['FullwidthSpaceFence.md', '# A\n\u3000```\n' + tailFromB, null],
+  ];
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-math-write-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(vault);
+  const request = vaultWorker(t, vault);
+  for (const [filename, content, inSectionToken] of listContCases) {
+    assert.deepEqual(extractNoteMetadata(content).headings.map((h) => h.text), ['A', 'B', 'C'], filename);
+    const noteFile = path.join(vault, filename);
+    await fs.writeFile(noteFile, content);
+    // Scoped replace under `# A` for text that only exists in `# B` must fail and leave the file untouched.
+    assert.equal(await request('replace_in_note', { path: filename, heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+    assert.equal(await fs.readFile(noteFile, 'utf8'), content);
+    if (inSectionToken) {
+      await request('replace_in_note', { path: filename, heading: 'A', find: inSectionToken, replace: 'ITEM' });
+      const afterReplace = await fs.readFile(noteFile, 'utf8');
+      assert.equal(afterReplace, content.replace(inSectionToken, 'ITEM'));
+      assert.ok(afterReplace.endsWith(tailFromB));
+    }
+    await request('write_note', { path: filename, mode: 'replace-section', heading: 'A', content: 'new' });
+    assert.equal(await fs.readFile(noteFile, 'utf8'), '# A\n\nnew\n\n' + tailFromB);
+  }
+
+  // P0 regression 3: multi-line link reference definitions and ATX headings containing `|` must never
+  // be swallowed as link-ref continuations or GFM table headers.
+  const refHeadingCases = [
+    ['RefSameLineTitleHeading.md', '# A\n[id]: /note "draft\n', '# B\nkeep"\n# C\n', ['A', 'B', 'C']],
+    ['RefMultiLabelHeading.md', '# A\n[draft\n', '# B\nkeep]: /note\n# C\n', ['A', 'B', 'C']],
+    ['RefNextLineTitleHeading.md', '# A\n[id]: /note\n"draft\n', '# B\nkeep"\n# C\n', ['A', 'B', 'C']],
+    ['AtxPipeNbsp.md', '# A\n', '# B |\u00a0\n--- | ---\nkeep\n# C\n', ['A', 'B |', 'C']],
+    ['AtxPipeBudget.md', '# A\n', '# B | budget\n--- | ---\nkeep\n# C\n', ['A', 'B | budget', 'C']],
+    ['IntroType7NoPipe.md', '# A\nintro\n<widget title="ab">\n---|---\n', '# B\nkeep\n\n# C\n', ['A', 'B', 'C']],
+    ['SetextTableH1.md', '# A\n', 'A | B\n---|---\nr | s\n===\nkeep\n# C\n', ['A', 'A | B\n---|---\nr | s', 'C']],
+    ['SetextPlainH1.md', '# A\n', 'Title\n===\nkeep\n# C\n', ['A', 'Title', 'C']],
+  ];
+  for (const [filename, headPart, tailPart, expectedHeadings] of refHeadingCases) {
+    const content = headPart + tailPart;
+    assert.deepEqual(extractNoteMetadata(content).headings.map((h) => h.text), expectedHeadings, filename);
+    const noteFile = path.join(vault, filename);
+    await fs.writeFile(noteFile, content);
+    assert.equal(await request('replace_in_note', { path: filename, heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+    assert.equal(await fs.readFile(noteFile, 'utf8'), content);
+    await request('write_note', { path: filename, mode: 'replace-section', heading: 'A', content: 'new' });
+    assert.equal(await fs.readFile(noteFile, 'utf8'), '# A\n\nnew\n\n' + tailPart);
+  }
+  const setextH2Tail = 'SubTitle\n---\nkeep\n## C\n';
+  const setextH2Content = '## A\n' + setextH2Tail;
+  assert.deepEqual(extractNoteMetadata(setextH2Content).headings.map((h) => h.text), ['A', 'SubTitle', 'C']);
+  const setextH2File = path.join(vault, 'SetextH2SameLevel.md');
+  await fs.writeFile(setextH2File, setextH2Content);
+  assert.equal(await request('replace_in_note', { path: 'SetextH2SameLevel.md', heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(setextH2File, 'utf8'), setextH2Content);
+  await request('write_note', { path: 'SetextH2SameLevel.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(setextH2File, 'utf8'), '## A\n\nnew\n\n' + setextH2Tail);
+
+  // Single-column pipe header followed by bare `---` (no `|` in separator) is a Setext H2 (matching Lezer/CM6),
+  // whereas `|---|` remains a valid 1-column table.
+  const singleColSetextTail = '| Title |\n---\nkeep\n## C\n';
+  const singleColSetextContent = '## A\n' + singleColSetextTail;
+  assert.deepEqual(extractNoteMetadata(singleColSetextContent).headings.map((h) => h.text), ['A', '| Title |', 'C']);
+  const singleColSetextFile = path.join(vault, 'SingleColSetextH2.md');
+  await fs.writeFile(singleColSetextFile, singleColSetextContent);
+  assert.equal(await request('replace_in_note', { path: 'SingleColSetextH2.md', heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(singleColSetextFile, 'utf8'), singleColSetextContent);
+  await request('write_note', { path: 'SingleColSetextH2.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(singleColSetextFile, 'utf8'), '## A\n\nnew\n\n' + singleColSetextTail);
+  assert.deepEqual(extractNoteMetadata('## A\n| Title |\n|---|\nkeep\n## C\n').headings.map((h) => h.text), ['A', 'C']);
+
+  // CRLF line endings must preserve HTML block termination, single-line math blocks, and GFM tables identically to LF.
+  assert.deepEqual(extractNoteMetadata('# A\r\n<div>\r\nx\r\n\r\n# B\r\n').headings.map((h) => h.text), ['A', 'B']);
+  assert.equal(scanMarkdownStructure('$$x^2$$\r\n').lines[0].inMath, true);
+  assert.deepEqual(extractNoteMetadata('# A\r\n| a | b |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\n# B\r\n').headings.map((h) => h.text), ['A', 'B']);
+
+  // Fence info string containing `|` must remain a fenced code block (not a table exposing `# B`).
+  const fencePipeContent = '# A\n~~~a|b\n---|---\n# B\nkeep\n~~~\n# C\n';
+  assert.deepEqual(extractNoteMetadata(fencePipeContent).headings.map((h) => h.text), ['A', 'C']);
+  const fencePipeFile = path.join(vault, 'FenceInfoPipe.md');
+  await fs.writeFile(fencePipeFile, fencePipeContent);
+  assert.equal(await request('replace_in_note', { path: 'FenceInfoPipe.md', heading: 'B', find: 'keep', replace: 'wrong' }), 'HEADING_NOT_FOUND');
+  assert.equal(await fs.readFile(fencePipeFile, 'utf8'), fencePipeContent);
+
+  // P0 regression 4: GFM table inside a multi-line link-ref title, empty `*`/`+` exiting a list table,
+  // closed math blocks with `|`, and type-7 HTML blocks with `|` must not create phantom `# B` headings.
+  const noPhantomBCases = [
+    ['RefTitleTable.md', '# A\n- [id]: /u "title\n  A | B\n  ---|---\n  end"\n  =====\ncontinued\n\n  $$\n' + tailFromB],
+    ['TableExitStar.md', '# A\n- A | B\n  ---|---\n  row\n*\n\n  $$\n  x\n\n' + tailFromB],
+    ['TableExitPlus.md', '# A\n- A | B\n  ---|---\n  row\n+\n\n  $$\n  x\n\n' + tailFromB],
+    ['MathMultiPipeTable.md', '# A\n$$a|b\n---|---\n# B\nkeep\n$$\n# C\n'],
+    ['Type7HtmlPipeTable.md', '# A\n<widget title="a|b">\n---|---\n# B\nkeep\n\n# C\n'],
+    ['IntroType7Pipe.md', '# A\nintro\n<widget title="a|b">\n---|---\n# B\nkeep\n\n# C\n'],
+    ['QuoteTableOrd2.md', '# A\n> A | B\n> ---|---\n> row\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteTablePlain.md', '# A\n> A | B\n> ---|---\n> row\ncontinued\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteParaOrd2.md', '# A\n> para\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteTableLoneMathOrd2.md', '# A\n> A | B\n> ---|---\n> row\n> $$\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteEscapedMathOrd2.md', '# A\n> $$x\\$$\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteHtmlCommentMathOrd2.md', '# A\n> <!--\n> $$\n> -->\n> para\n> $$\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['ListIndent1Math.md', '# A\n- item\n $$\n# B\nkeep\n$$\n# C\n'],
+    ['SelfClosingWidgetMath.md', '# A\n<widget/>\n$$\n\n# B\nkeep\n$$\n# C\n'],
+    ['TableIndent4RowOrd2.md', '# A\na|b\n---|---\n    row\n2. item\n\n   $$\n# B\nkeep\n$$\n# C\n'],
+  ];
+  for (const [filename, content] of noPhantomBCases) {
+    assert.deepEqual(extractNoteMetadata(content).headings.map((h) => h.text), ['A', 'C'], filename);
+    const noteFile = path.join(vault, filename);
+    await fs.writeFile(noteFile, content);
+    assert.equal(await request('replace_in_note', { path: filename, heading: 'B', find: 'keep', replace: 'wrong' }), 'HEADING_NOT_FOUND');
+    assert.equal(await request('write_note', { path: filename, mode: 'replace-section', headingPath: ['B'], content: 'new' }), 'HEADING_NOT_FOUND');
+    assert.equal(await fs.readFile(noteFile, 'utf8'), content);
+  }
+  assert.deepEqual(extractNoteMetadata('# A\n$$a|b$$\n---|---\n# B\n').headings.map((h) => h.text), ['A', 'B']);
+  assert.deepEqual(extractNoteMetadata('# A\n$$a|b\n---|---\n1 | 2\n\n# B\n').headings.map((h) => h.text), ['A', 'B']);
+
+  // Negative controls for lazy continuation: de-indented headings, HTML blocks, or non-paragraph blocks must exit the list stack.
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n# Mid\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'Mid', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- # ListH\nnot-lazy\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n\nnot-lazy\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n  ===\nnot-lazy\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n<div>\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n1. more\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  // Fake block ID inside an HTML block must also be ignored.
+  assert.throws(() => selectNoteRange('<div>\nfake ^h1\n</div>\n', { blockId: 'h1' }), { code: 'BLOCK_NOT_FOUND' });
+
+  // P1 regression: fake `^id` inside a math block is ignored, while external block IDs work.
+  const withFakeBlockId = '$$\nx ^2\n$$\n\nreal ^2\n';
+  const range2 = selectNoteRange(withFakeBlockId, { blockId: '2' });
+  assert.equal(range2.content, 'real');
+  assert.equal(replaceInBody(withFakeBlockId, { blockId: '2', find: 'real', replace: 'updated', dryRun: true }, '\n').count, 1);
+  assert.throws(() => selectNoteRange('$$\nx ^only\n$$\n', { blockId: 'only' }), { code: 'BLOCK_NOT_FOUND' });
+  assert.equal(selectNoteRange('$$\nx^2\n$$\n\n^eq1\n', { blockId: 'eq1' }).content, '$$\nx^2\n$$');
+  assert.equal(selectNoteRange('$$x^2$$ ^eq2\n', { blockId: 'eq2' }).content, '$$x^2$$');
+
+  // P0 regressions: standalone CR (`\r`) line breaks and empty ATX headings (`#`) must act as section boundaries.
+  const crTail = '# B\nkeep\n# C\n- [ ] first\n- [ ] second\n';
+  const crDoc = '# A\nfirst\r' + crTail;
+  assert.deepEqual(extractNoteMetadata(crDoc).headings.map((h) => h.text), ['A', 'B', 'C']);
+  const crFile = path.join(vault, 'StandaloneCr.md');
+  await fs.writeFile(crFile, crDoc);
+  assert.equal(await request('replace_in_note', { path: 'StandaloneCr.md', heading: 'A', find: 'keep', replace: 'wrong' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(crFile, 'utf8'), crDoc);
+  await request('write_note', { path: 'StandaloneCr.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(crFile, 'utf8'), '# A\n\nnew\n\n' + crTail);
+
+  const emptyHeadingTail = '#\nkeep\n# C\n';
+  const emptyHeadingDoc = '# A\n' + emptyHeadingTail;
+  const emptyHeadingFile = path.join(vault, 'EmptyAtxHeading.md');
+  await fs.writeFile(emptyHeadingFile, emptyHeadingDoc);
+  assert.equal(await request('replace_in_note', { path: 'EmptyAtxHeading.md', heading: 'A', find: 'keep', replace: 'wrong' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(emptyHeadingFile, 'utf8'), emptyHeadingDoc);
+  await request('write_note', { path: 'EmptyAtxHeading.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(emptyHeadingFile, 'utf8'), '# A\n\nnew\n\n' + emptyHeadingTail);
+
+  // P1 regression: unclosed fenced code inside a blockquote or list item ends on dedent/blank line,
+  // so appending a new heading must NOT inject a stray top-level closing ``` that opens a new code block;
+  // top-level unclosed ~~~ or ```` fences must close with their matching marker.
+  for (const [filename, content, expectCloser] of [
+    ['QuotedUnclosedFence.md', '# A\n> ```\n> example\n', null],
+    ['ListUnclosedFence.md', '# A\n- ```\n  example\n', null],
+    ['TopTildeUnclosedFence.md', '# A\n~~~\ncode\n', '~~~'],
+    ['TopFourTickUnclosedFence.md', '# A\n````\ncode\n', '````'],
+  ]) {
+    const file = path.join(vault, filename);
+    await fs.writeFile(file, content);
+    await request('write_note', { path: filename, mode: 'append-heading', heading: 'New', content: 'body' });
+    const readNew = await request('read_note', { path: filename, heading: 'New' });
+    assert.equal(readNew.content.includes('body'), true, filename);
+    const written = await fs.readFile(file, 'utf8');
+    if (expectCloser === null) {
+      assert.ok(!/^```$/m.test(written), `${filename} must not add a stray top-level fence`);
+    } else {
+      assert.ok(written.includes('\n' + expectCloser + '\n'), `${filename} must close with ${expectCloser}`);
+    }
+  }
+
+  // P2 regression: currency `$` in adjacent table cells must not swallow real wikilinks/tags in middle columns.
+  const currencyTable = '| a | b | c |\n|---|---|---|\n| $5 | [[Real]] #todo | US$ |\n';
+  const currencyMeta = extractNoteMetadata(currencyTable);
+  assert.deepEqual(currencyMeta.wikilinks.map((w) => w.target), ['Real']);
+  assert.ok(currencyMeta.tags.includes('todo'));
+
+  // P1/P2 regression: truly unclosed `$$ x` lines (zero closed math blocks) must stay linear via `noCloseUntil`.
+  const makeUnclosed = (count) => Array(count).fill('$$ x').join('\n') + '\n';
+  const smallDoc = makeUnclosed(2000);
+  const largeDoc = makeUnclosed(10000);
+  const tSmallStart = process.hrtime.bigint();
+  const smallStruct = scanMarkdownStructure(smallDoc);
+  const tSmallMs = Number(process.hrtime.bigint() - tSmallStart) / 1e6;
+  const tLargeStart = process.hrtime.bigint();
+  const largeStruct = scanMarkdownStructure(largeDoc);
+  const tLargeMs = Number(process.hrtime.bigint() - tLargeStart) / 1e6;
+  assert.ok(smallStruct.lines.every((line) => !line.inMath), 'unclosed $$ x fixture must contain zero closed math blocks');
+  assert.ok(largeStruct.lines.every((line) => !line.inMath), 'large unclosed $$ x fixture must contain zero closed math blocks');
+  assert.ok(tLargeMs < 250 && tLargeMs < Math.max(tSmallMs * 12, 50), `expected linear scaling, got ${tSmallMs.toFixed(1)}ms -> ${tLargeMs.toFixed(1)}ms`);
+
+  // P1/P2 regressions on page.html's unified @lezer/markdown preview renderer:
+  // linear scaling on repeated `> para\n2. item\n`, table overflow text preservation,
+  // full bare URLs with query/fragment, and inline rendering inside unresolved brackets.
+  const vm = require('node:vm');
+  const pageHtml = await fs.readFile(path.join(__dirname, '../obsidian-vault/ui/page.html'), 'utf8');
+  assert.ok(!pageHtml.includes('id="vendor-markdown-it"'), 'page.html must no longer inline vendor-markdown-it');
+  const vendorEditor = pageHtml.match(/<script id="vendor-note-editor">([\s\S]*?)<\/script>/)[1];
+  const sandbox = {};
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(vendorEditor, sandbox);
+  const { renderMarkdownHtml } = sandbox.NoteEditorBundle;
+  assert.equal(typeof renderMarkdownHtml, 'function');
+  const tQ256Start = process.hrtime.bigint();
+  renderMarkdownHtml('> para\n2. item\n'.repeat(256));
+  const tQ256Ms = Number(process.hrtime.bigint() - tQ256Start) / 1e6;
+  const tQ1024Start = process.hrtime.bigint();
+  const q1024Html = renderMarkdownHtml('> para\n2. item\n'.repeat(1024));
+  const tQ1024Ms = Number(process.hrtime.bigint() - tQ1024Start) / 1e6;
+  assert.ok(q1024Html.includes('<blockquote>'), 'repeated quote fixture must render blockquote');
+  assert.ok(tQ1024Ms < 150 && tQ1024Ms < Math.max(tQ256Ms * 10, 40), `expected linear quote preview scaling, got ${tQ256Ms.toFixed(1)}ms -> ${tQ1024Ms.toFixed(1)}ms`);
+
+  const wideRow = (x) => Array(257).fill(x).join('|');
+  const overflowHtml = renderMarkdownHtml(wideRow('field') + '\n' + wideRow('---') + '\n' + 'item\n'.repeat(256) + 'final recorded total\n\n# Next\n');
+  assert.ok(overflowHtml.includes('final recorded total'), 'table overflow must preserve remaining prose');
+  assert.ok(overflowHtml.includes('<h1>Next</h1>'), 'heading after table overflow must still render');
+  const bareUrlHtml = renderMarkdownHtml('https://example.org?ticket=42 and https://example.org#current and [https://example.org](https://example.net/page) and **https://example.org**\n');
+  assert.ok(bareUrlHtml.includes('href="https://example.org?ticket=42"'));
+  assert.ok(bareUrlHtml.includes('href="https://example.org#current"'));
+  assert.ok(bareUrlHtml.includes('<a href="https://example.net/page">https://example.org</a>'));
+  assert.ok(bareUrlHtml.includes('<strong><a href="https://example.org">https://example.org</a></strong>'));
+  const bracketHtml = renderMarkdownHtml('[sum $x$ or *y*]\n');
+  assert.ok(bracketHtml.includes('data-math="x"') && bracketHtml.includes('<em>y</em>'));
 });

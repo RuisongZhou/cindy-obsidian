@@ -33,7 +33,7 @@ obsidian-vault/
 │   ├── tools/        工具实现
 │   ├── lib/          底层模块：路径安全、读写、解析、索引等
 │   └── *.cjs         写入回执、改动日志、确认记录、Obsidian 命令行适配
-├── ui/               工作台页面（内联了 markdown-it 和笔记编辑器）
+├── ui/               工作台页面（内联了基于 CodeMirror 6 / @lezer/markdown 的笔记编辑器与预览渲染器）
 ├── THIRD_PARTY_NOTICES.md  内联的第三方组件及许可
 ├── settings.html     设置页
 ├── skills/           斜杠指令
@@ -41,9 +41,8 @@ obsidian-vault/
 └── locales/          多语言文案
 tests/                单元测试
 scripts/
-├── editor/           笔记编辑器（CodeMirror 6）的构建，产物内联进 ui/page.html
-├── build-local-workbench.mjs  从 ui/page.html 生成本机工作台
-└── vendor_markdown_it.py  内联 markdown-it
+├── editor/           笔记编辑器与预览渲染器（CodeMirror 6 / @lezer/markdown / Temml）的构建，产物内联进 ui/page.html
+└── build-local-workbench.mjs  从 ui/page.html 生成本机工作台
 ```
 
 依赖方向为 `tools/` → `lib/`。收件箱与伙伴文件夹规则只在 `node/lib/companion.cjs` 实现。

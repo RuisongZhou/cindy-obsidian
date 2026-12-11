@@ -1,3 +1,5 @@
+import { matchInlineMathAt } from './math.js';
+
 const lineBreak = /<br[ \t]*\/?>/iy;
 const backticks = /`+/gy;
 
@@ -10,6 +12,10 @@ export function matchTableInline(source, from) {
   if (source[from] === '<') {
     const markup = tableBreakAt(source, from);
     if (markup) return { token: { type: 'tableBreak', markup }, end: from + markup.length };
+  }
+  if (source[from] === '$') {
+    const math = matchInlineMathAt(source, from);
+    if (math) return { token: { type: 'tableMath', raw: source.slice(math.from, math.to) }, end: math.to };
   }
   if (source[from] !== '`') return null;
   backticks.lastIndex = from;
@@ -40,6 +46,12 @@ export function renderTableInline(token, makeMark) {
     wrap.className = 'cm-atomic-table-break';
     wrap.append(makeMark(token.markup), document.createElement('br'));
     return wrap;
+  }
+  if (token.type === 'tableMath') {
+    const span = document.createElement('span');
+    span.className = 'cm-atomic-table-math';
+    span.textContent = token.raw;
+    return span;
   }
   if (token.type !== 'tableCode') return null;
   const { marker, text } = token;

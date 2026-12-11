@@ -184,7 +184,7 @@ const handlers = {
         editDetails = { scope: 'block', blockId: block.id };
       } else if (mode === 'append') {
         const struct = scanMarkdownStructure(nextBody);
-        const safeBase = struct.unclosedFence ? nextBody + eol + '```' : nextBody;
+        const safeBase = struct.unclosedFence ? nextBody + eol + (struct.unclosedFenceCloser || '```') : nextBody;
         const trimmedBase = safeBase.replace(/(\r?\n)+$/, '');
         const payload = incomingContent.replace(/^(\r?\n)+|(\r?\n)+$/g, '');
         nextBody = (trimmedBase ? trimmedBase + eol + eol : '') + payload + eol;
