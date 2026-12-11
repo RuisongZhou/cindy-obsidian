@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.2.4",
-  "releaseNotes": "表格单元格支持 Obsidian 双链别名、标签、注释和上下标，编辑保存时保留列对齐标记。笔记、日记和伙伴回复预览增加随侧栏宽度调整的两侧留白。",
+  "version": "1.3.0",
+  "releaseNotes": "正文与表格单元格新增行内和块级 LaTeX 数学公式渲染（原生 MathML，支持矩阵与编辑往返）；将 Mermaid 渲染器独立拆包按需加载以瘦身工作台页面；实时编辑器、工作台预览与后端扫描统一采用 @lezer/markdown 解析器，移除内联 markdown-it，修复章节边界与日记待办勾选偏移问题。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
