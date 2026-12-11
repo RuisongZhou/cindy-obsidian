@@ -12,22 +12,87 @@ const pagePath = join(vault, 'ui', 'page.html');
 const noticesPath = join(vault, 'THIRD_PARTY_NOTICES.md');
 
 function replaceEditorSource(source, pattern, replacement) {
-  if (!pattern.test(source)) throw new Error('Atomic Editor image adapter needs updating: ' + pattern);
+  if (!pattern.test(source)) throw new Error('Atomic Editor workbench adapter needs updating: ' + pattern);
   return source.replace(pattern, replacement);
 }
 
 // The pinned table widget assigns raw Markdown URLs to img.src. Supply the
 // workbench renderer at creation and editing time, before any request starts.
-const workbenchImageAdapter = {
-  name: 'workbench-images',
+const workbenchEditorAdapter = {
+  name: 'workbench-editor',
   setup(build) {
     build.onLoad({ filter: /(?:table-widget|wiki-links)\.js$/ }, ({ path }) => {
       if (!path.split(sep).includes('atomic-editor') && !path.includes('@atomic-editor')) return;
       let contents = readFileSync(path, 'utf8');
       if (path.endsWith('table-widget.js')) {
+        // Keep the widget's edit and caret handling, with extra tokens for table code and breaks.
+        contents = 'import { matchTableInline, renderTableInline } from ' +
+          JSON.stringify(join(here, 'src', 'table-inline.js')) + ';\n' + contents;
+        contents = replaceEditorSource(contents, /textBuf \+= raw\[i \+ 1\];/,
+          "flushText();\n            tokens.push({ type: 'escaped', text: raw[i + 1] });");
+        contents = replaceEditorSource(contents, /const match = matchCellMarkAt\(raw, i\);/,
+          'const match = matchTableInline(raw, i) ?? matchCellMarkAt(raw, i);');
+        contents = replaceEditorSource(contents, /function renderCellToken\(tok\) \{/,
+          'function renderCellToken(tok) {\n    const tableInline = renderTableInline(tok, makeCellMark);\n    if (tableInline) return tableInline;');
+        contents = replaceEditorSource(contents, /const MARK_WRAP_CLASSES = \[/,
+          "const MARK_WRAP_CLASSES = [\n    'cm-atomic-table-code-wrap',");
+        contents = replaceEditorSource(contents, /if \(s\.endsWith\('\|'\)\)/,
+          "if (/(?<!\\\\)(?:\\\\\\\\)*\\|$/.test(s))");
+        contents = replaceEditorSource(contents, /\.replace\(\/\\s\+\/g, ' '\)\.trim\(\)/,
+          ".replace(/\\r\\n?|\\n/g, ' ').trim()");
+        contents = replaceEditorSource(contents, /\.replace\(\/\\s\+\/g, ' '\)\n\s+\.trim\(\)/,
+          ".replace(/\\r\\n?|\\n/g, ' ').trim()");
+        contents = replaceEditorSource(contents, /const rows = \[\];/,
+          'const rows = [];\n    let delimiters = [];');
+        contents = replaceEditorSource(contents, /else if \(cursor\.name === 'TableRow'\)/,
+          "else if (cursor.name === 'TableDelimiter') {\n            delimiters = collectCells(state, cursor.node);\n        }\n        else if (cursor.name === 'TableRow')");
+        contents = replaceEditorSource(contents, /return \{ header, rows \};/g, 'return { header, rows, delimiters };');
+        contents = replaceEditorSource(contents, /model\.header\.map\(\(\) => '---'\)/,
+          "model.header.map((_, col) => model.delimiters?.[col] ?? '---')");
+        contents = replaceEditorSource(contents, /const header = Array\.from\(wrap\.querySelectorAll\('thead th'\)\)\.map\(readCellSource\);/,
+          "const headings = Array.from(wrap.querySelectorAll('thead th'));\n    const header = headings.map(readCellSource);\n    const delimiters = headings.map(cell => cell.dataset.delimiter);");
+        contents = replaceEditorSource(contents, /for \(const text of this\.model\.header\) \{/,
+          'for (const [index, text] of this.model.header.entries()) {');
+        contents = replaceEditorSource(contents, /makeCell\('th', text, view\)/,
+          "makeCell('th', text, view, this.model.delimiters[index])");
+        contents = replaceEditorSource(contents, /makeCell\('td', row\[c\] \?\? '', view\)/,
+          "makeCell('td', row[c] ?? '', view, this.model.delimiters[c])");
+        contents = replaceEditorSource(contents, /function makeCell\(tag, text, view\) \{/,
+          'function makeCell(tag, text, view, delimiter) {');
+        contents = replaceEditorSource(contents, /const cell = document\.createElement\(tag\);/,
+          'const cell = document.createElement(tag);\n    applyCellDelimiter(cell, delimiter);');
+        contents = replaceEditorSource(contents, /(m\.header\.splice\((row|col)(?: \+ 1)?, (?:0, ''|1)\);)/g,
+          (statement) => statement + '\n            ' + statement.replace('m.header', 'm.delimiters').replace("''", "'---'"));
+        contents = replaceEditorSource(contents, /if \(target instanceof Node && source\.contains\(target\)\)/,
+          "if (target instanceof Node && (source.contains(target) ||\n            (target instanceof Element ? target : target.parentElement)?.closest('.cm-atomic-table-rendered :is(a, button)')))");
         contents = replaceEditorSource(contents, /\/\/ Scan raw markdown for[\s\S]*?(?=\/\/ ---- position resolution)/, `
 const tableImagesFacet = Facet.define({ combine: (values) => values[0] });
+const tableTextFacet = Facet.define({ combine: (values) => values[0] });
 const cellImageRefs = new WeakMap();
+const cellText = new WeakMap();
+function applyCellDelimiter(cell, delimiter = '---') {
+    if (cell.tagName === 'TH') cell.dataset.delimiter = delimiter;
+    const left = delimiter.startsWith(':');
+    const right = delimiter.endsWith(':');
+    cell.style.textAlign = right ? (left ? 'center' : 'right') : (left ? 'left' : '');
+}
+function refreshTableText(cell, view, raw) {
+    const render = view.state.facet(tableTextFacet);
+    if (!render) return;
+    const source = getCellSource(cell);
+    const doc = view.state.doc;
+    const previous = cellText.get(cell);
+    if (previous?.raw === raw && (previous.doc === doc || !raw.includes('['))) return;
+    let preview = previous?.preview;
+    if (!preview) {
+        preview = document.createElement('div');
+        preview.className = 'cm-atomic-table-rendered md';
+        preview.contentEditable = 'false';
+        source.before(preview);
+    }
+    render(preview, raw, doc);
+    cellText.set(cell, { raw, doc, preview });
+}
 function resizeTableImage(cell, view, renderer, raw, ref, width) {
     if (!cell.isConnected || view.state.readOnly || cell.dataset.raw !== raw) return;
     const table = cell.closest('.cm-atomic-table');
@@ -57,6 +122,7 @@ function resizeTableImage(cell, view, renderer, raw, ref, width) {
 function refreshCellPreview(cell, view) {
     const renderer = view.state.facet(tableImagesFacet);
     const raw = cell.dataset.raw ?? '';
+    refreshTableText(cell, view, raw);
     const refs = renderer?.parse(raw, view.state.doc) ?? [];
     const key = refs.length ? JSON.stringify([raw, refs]) : undefined;
     if (cellImageRefs.get(cell) === key) return;
@@ -96,6 +162,7 @@ function refreshCellPreview(cell, view) {
         const values = header.concat(rows.flatMap((row) => header.map((_, col) => row[col] ?? '')));
         getAllCells(wrap).forEach((cell, index) => {
             const raw = values[index];
+            applyCellDelimiter(cell, this.model.delimiters[index % header.length]);
             if (cell.dataset.raw !== raw) {
                 const source = getCellSource(cell);
                 const offset = getCaretCharOffset(source);
@@ -113,7 +180,8 @@ function refreshCellPreview(cell, view) {
 `);
         contents = replaceEditorSource(contents, /if \(!changeAffectsTables\(tr, deco\)\)/,
           'if (!changeAffectsTables(tr, deco) && !tr.state.facet(tableImagesFacet)?.refreshOnChange(tr))');
-        contents = replaceEditorSource(contents, /(?=        \.\.\.\(config\.onLinkClick)/, '        ...(config.images ? [tableImagesFacet.of(config.images)] : []),\n');
+        contents = replaceEditorSource(contents, /(?=        \.\.\.\(config\.onLinkClick)/,
+          '        ...(config.images ? [tableImagesFacet.of(config.images)] : []),\n        ...(config.renderInline ? [tableTextFacet.of(config.renderInline)] : []),\n');
       } else {
         // An image embed is handled by the image widget, including embeds with a width.
         contents = replaceEditorSource(contents, /if \(link.label \|\|/, 'if (this.config.ignoreLink?.(link, this.view.state.doc) || link.label ||');
@@ -150,7 +218,7 @@ const result = await build({
   charset: 'utf8',
   metafile: true,
   logLevel: 'warning',
-  plugins: [workbenchImageAdapter, mermaidModule],
+  plugins: [workbenchEditorAdapter, mermaidModule],
 });
 
 // The remote host sends this HTML in JSON. Single-quoted JS literals

@@ -34,6 +34,7 @@ import {
 } from '@atomic-editor/editor';
 import { mermaidEditor } from './mermaid-editor.js';
 export { createMermaidPreview, isMermaidFence, setMermaidTheme } from './mermaid.js';
+export { tableBreakAt } from './table-inline.js';
 
 // Syntax highlighters for fenced code blocks (uses bundled Lezer parsers + lightweight stream grammars).
 const plainCodeLanguage = StreamLanguage.define({
@@ -577,6 +578,7 @@ function create(options) {
     onChanges,
     wiki = {},
     images,
+    renderTableInline,
     placeholder,
     labels = {},
   } = options;
@@ -620,6 +622,7 @@ function create(options) {
         keymap.of([...closeBracketsKeymap, ...historyKeymap, ...markdownKeymap, indentWithTab, ...defaultKeymap]),
         tables({
           onLinkClick,
+          renderInline: renderTableInline,
           images: images && {
             parse: (raw, doc) => parseTableImages(raw, doc, images.parse),
             render: images.render,

@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.2.2",
-  "releaseNotes": "实时编辑器、日记和伙伴回复预览可渲染 Mermaid 图表。图表默认适应侧栏宽度，支持拖动缩放。编辑器可切回源码，渲染失败时显示错误提示和原始源码。",
+  "version": "1.2.4",
+  "releaseNotes": "表格单元格支持 Obsidian 双链别名、标签、注释和上下标，编辑保存时保留列对齐标记。笔记、日记和伙伴回复预览增加随侧栏宽度调整的两侧留白。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",

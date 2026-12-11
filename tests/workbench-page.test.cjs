@@ -504,7 +504,7 @@ test('table cells wrap in narrow panes and extra columns scroll within the table
     const interval = setInterval(() => {
       if (!document.body.dataset.noteTables) {
         const [regular, wide] = document.querySelectorAll('#doc .cm-atomic-table');
-        if (!fitsWithWrappedText(regular, 'tbody tr:last-child td .cm-atomic-table-cell-source')) return;
+        if (!fitsWithWrappedText(regular, 'tbody tr:last-child td .cm-atomic-table-rendered')) return;
         if (!wide || wide.scrollWidth <= wide.clientWidth) return;
         wide.scrollLeft = wide.scrollWidth;
         const lastColumn = wide.querySelector('th:last-child').getBoundingClientRect();
@@ -522,6 +522,128 @@ test('table cells wrap in narrow panes and extra columns scroll within the table
   `);
   await page.waitFor(/data-note-tables="wrapped-and-scrollable"/);
   await page.waitFor(/data-daily-table="wrapped"/);
+});
+
+test('table code and line breaks render and round-trip through an edited cell', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const cell = '`Parcelable`<br>入参：`A  \\| B`<BR />出参：`` <br> ` literal ``<br/>done \\<br> <br class="ordinary">';
+  const markdown = [
+    '| 接口<br>说明 | 保留列 |',
+    '| --- | --- |',
+    `| ${cell} | intact |`,
+  ].join('\n');
+  const edited = markdown.replace('done', 'saved');
+  let saved;
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    const note = path.join(vault, 'Plan.md');
+    await fs.writeFile(note, markdown + '\n');
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+    return async (tool, _args, reply) => {
+      if (tool === 'save_note_source' && !reply.error) saved = await fs.readFile(note, 'utf8');
+    };
+  }, `
+    function renders(table) {
+      const td = table?.querySelector('tbody td');
+      const cell = td?.querySelector('.cm-atomic-table-rendered') ?? td;
+      const neighbor = td?.nextElementSibling;
+      const neighborText = neighbor?.querySelector('.cm-atomic-table-rendered')?.textContent ?? neighbor?.textContent;
+      if (!cell || table.querySelector('th br') === null || neighborText !== 'intact') return false;
+      const code = [...cell.querySelectorAll('code')].map((span) => span.textContent);
+      return code.join(',') === ${JSON.stringify('Parcelable,A  \\| B,<br> ` literal')} &&
+        cell.querySelectorAll('br').length === 3 &&
+        cell.innerText.includes('done <br> <br class="ordinary">');
+    }
+    let dailyOpened = false;
+    const tick = setInterval(() => {
+      if (document.body.dataset.tableCodeEdited) {
+        if (!dailyOpened && document.querySelector('#save-state').textContent === 'Saved') {
+          dailyOpened = true;
+          document.querySelector('[data-tab="daily"]').click();
+        }
+        if (renders(document.querySelector('#daily-body table'))) {
+          document.body.dataset.tableCodeDaily = 'rendered';
+          clearInterval(tick);
+        }
+        return;
+      }
+      const table = document.querySelector('#doc .cm-atomic-table table');
+      if (!renders(table)) return;
+      const source = table.querySelector('tbody td .cm-atomic-table-cell-source');
+      source.focus();
+      const walker = document.createTreeWalker(source, NodeFilter.SHOW_TEXT);
+      let text;
+      while ((text = walker.nextNode()) && !text.data.includes('done')) {}
+      text.data = text.data.replace('done', 'saved');
+      source.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+      source.blur();
+      document.body.dataset.tableCodeEdited = source.previousElementSibling.innerText.includes('saved <br>') ? 'rendered' : 'failed';
+    }, 50);
+  `);
+  await page.waitFor(/data-table-code-edited="rendered"/);
+  await page.waitFor(/data-table-code-daily="rendered"/);
+  assert.equal(saved, edited + '\n');
+});
+
+test('table previews use Obsidian formatting and retain alignment and side insets when editing', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const markdown = [
+    '| Left | Center | Right |',
+    '| :-- | :--: | --: |',
+    '| [[Other\\|Alias]] | before %%hidden%% **bold `**` tail** #tag/sub | A &amp; B H<sub>2</sub> [Reference][ref] |',
+    '',
+    '[ref]: https://example.com/reference "Ref"',
+    '',
+  ].join('\n');
+  let saved;
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    const note = path.join(vault, 'Plan.md');
+    await fs.writeFile(note, markdown);
+    await fs.writeFile(path.join(vault, 'Other.md'), '# Other\n');
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+    return async (tool, _args, reply) => {
+      if (tool === 'save_note_source' && !reply.error) saved = await fs.readFile(note, 'utf8');
+    };
+  }, `
+    document.body.style.width = '360px';
+    const hasInset = (element, edge = document.body) => {
+      const bounds = edge.getBoundingClientRect();
+      const content = element.getBoundingClientRect();
+      return content.left - bounds.left >= 20 && bounds.right - content.right >= 20;
+    };
+    function matches(table) {
+      if (!table) return false;
+      const alignment = [...table.querySelectorAll('th')].map(th => getComputedStyle(th).textAlign);
+      return alignment.join(',') === 'left,center,right' &&
+        table.querySelector('button[data-target="Other"]')?.textContent === 'Alias' &&
+        table.querySelector('strong code')?.textContent === '**' &&
+        table.querySelector('.md-tag')?.textContent === '#tag/sub' &&
+        table.querySelector('sub')?.textContent === '2' &&
+        table.querySelector('a[title="Ref"]')?.href === 'https://example.com/reference';
+    }
+    const tick = setInterval(() => {
+      if (!document.body.dataset.tableCompatibility) {
+        const wrap = document.querySelector('#doc .cm-atomic-table');
+        const table = wrap?.querySelector('table');
+        const rendered = table?.querySelector('tbody td:nth-child(2) .cm-atomic-table-rendered');
+        if (!matches(table) || rendered.textContent.includes('hidden') || !hasInset(wrap)) return;
+        const source = table.querySelector('tbody .cm-atomic-table-cell-source');
+        source.focus();
+        source.textContent += ' updated';
+        source.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        source.blur();
+        document.body.dataset.tableCompatibility = 'live';
+      } else if (!document.body.dataset.tableDailyOpened && document.querySelector('#save-state').textContent === 'Saved') {
+        document.body.dataset.tableDailyOpened = 'yes';
+        document.querySelector('[data-tab="daily"]').click();
+      } else if (document.body.dataset.tableDailyOpened) {
+        const daily = document.querySelector('#daily-body');
+        if (!matches(daily.querySelector('table')) || !hasInset(daily)) return;
+        document.body.dataset.tableDailyCompatibility = 'rendered';
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-table-compatibility="live"/);
+  await page.waitFor(/data-table-daily-compatibility="rendered"/);
+  assert.equal(saved, markdown.replace('[[Other\\|Alias]]', '[[Other\\|Alias]] updated'));
 });
 
 test('open notes refresh table cells and local images after an agent edit', { skip: !chrome && 'no Chrome found' }, async (t) => {
