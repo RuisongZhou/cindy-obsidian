@@ -49,9 +49,9 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 笔记的实时预览编辑器由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor)（Obsidian 风格的实时预览）和 [CodeMirror 6](https://codemirror.net/) 组成。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`cd scripts/editor && npm ci --ignore-scripts && npm run build`。
 
-编辑器和 Markdown 预览共用 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器，同样随工作台打包。
+本机侧栏工作台按需加载独立打包的 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器（`ui/mermaid-vendor.js`，SHA-256: `c889d4c689a478835f8d8b88b9c5c0b035bc403af345eaa363e2895676beec23`），不再内联进单文件 `ui/page.html`。
 
-打包进页面的包：
+编辑器与侧栏 Mermaid 模块的依赖：
 
 | 包 | 版本 | 许可 |
 | --- | --- | --- |

@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { execFileSync, spawn } = require('node:child_process');
-const { mkdtempSync } = require('node:fs');
+const { existsSync, mkdtempSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -727,8 +728,22 @@ test('the sidebar has a single Obsidian entry and both pages come from one sourc
     assert.equal(data.mainView.title, data.name, relFile);
   }
 
-  // The native page is generated from page.html, so the two cannot drift apart.
+  // The native page, mermaid-vendor.js, and THIRD_PARTY_NOTICES are verified against the editor build.
   execFileSync(process.execPath, [path.join(__dirname, '../scripts/build-local-workbench.mjs'), '--check']);
+  // Always validate mermaid-vendor.js syntax and raw-byte SHA-256 even on a clean checkout without editor node_modules.
+  const mermaidVendorPath = path.join(root, 'ui/mermaid-vendor.js');
+  execFileSync(process.execPath, ['--check', mermaidVendorPath]);
+  const mermaidVendorBytes = await fs.readFile(mermaidVendorPath);
+  const notices = await fs.readFile(path.join(root, 'THIRD_PARTY_NOTICES.md'), 'utf8');
+  const recordedSha = /`ui\/mermaid-vendor\.js`[^`\n]*SHA-256:\s*`([a-f0-9]{64})`/i.exec(notices)?.[1];
+  assert.ok(recordedSha, 'THIRD_PARTY_NOTICES.md must record the SHA-256 of ui/mermaid-vendor.js');
+  assert.equal(createHash('sha256').update(mermaidVendorBytes).digest('hex'), recordedSha, 'ui/mermaid-vendor.js SHA-256 mismatch');
+  assert.ok(mermaidVendorBytes.length > 100 * 1024 && /\bexport\s*\{/.test(mermaidVendorBytes.toString('utf8')), 'mermaid-vendor.js must be a valid ESM bundle');
+  if (existsSync(path.join(__dirname, '../scripts/editor/node_modules')) || process.env.CI) {
+    execFileSync(process.execPath, [path.join(__dirname, '../scripts/editor/build.mjs'), '--check']);
+  }
+  const pageHtmlStat = await fs.stat(path.join(root, 'ui/page.html'));
+  assert.ok(pageHtmlStat.size < 1.5 * 1024 * 1024, 'page.html should not inline Mermaid');
 });
 
 test('partner folders take default destinations only, and reply capture never duplicates', async (t) => {

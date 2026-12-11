@@ -18,7 +18,7 @@ const js = scripts.slice(0, 2).map((script) => script[2]).join('\n;\n') + '\n;\n
 for (const [filename, content] of [['local-workbench.html', html], ['local-workbench.js', js]]) {
   const file = new URL(filename, directory);
   if (process.argv.includes('--check')) {
-    if (readFileSync(file, 'utf8') !== content) throw new Error(filename + ' is stale. Run node scripts/build-local-workbench.mjs');
+    if (!readFileSync(file).equals(Buffer.from(content, 'utf8'))) throw new Error(filename + ' is stale. Run node scripts/build-local-workbench.mjs');
   } else {
     writeFileSync(file, content);
   }

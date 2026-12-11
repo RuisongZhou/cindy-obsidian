@@ -2,6 +2,7 @@
 // package list in ../../obsidian-vault/THIRD_PARTY_NOTICES.md.   Run:  npm ci --ignore-scripts && npm run build
 import { build, transform } from 'esbuild';
 import { minify } from 'terser';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const vault = join(here, '..', '..', 'obsidian-vault');
 const pagePath = join(vault, 'ui', 'page.html');
+const mermaidVendorPath = join(vault, 'ui', 'mermaid-vendor.js');
 const noticesPath = join(vault, 'THIRD_PARTY_NOTICES.md');
+const checkOnly = process.argv.includes('--check');
 
 function replaceEditorSource(source, pattern, replacement) {
   if (!pattern.test(source)) throw new Error('Atomic Editor workbench adapter needs updating: ' + pattern);
@@ -207,6 +210,7 @@ const mermaidModule = {
 };
 
 const result = await build({
+  absWorkingDir: here,
   entryPoints: [join(here, 'src', 'entry.js')],
   bundle: true,
   write: false,
@@ -218,7 +222,28 @@ const result = await build({
   charset: 'utf8',
   metafile: true,
   logLevel: 'warning',
-  plugins: [workbenchEditorAdapter, mermaidModule],
+  plugins: [workbenchEditorAdapter],
+});
+
+// Build Mermaid Tiny as a standalone ES module so the local sidebar workbench
+// loads it on demand without bloating the single-file MCP workbench page.
+const mermaidResult = await build({
+  absWorkingDir: here,
+  stdin: {
+    contents: "export { default } from '@mermaid-js/tiny';",
+    resolveDir: here,
+    loader: 'js',
+  },
+  bundle: true,
+  write: false,
+  minify: true,
+  format: 'esm',
+  target: 'chrome110',
+  legalComments: 'eof',
+  charset: 'utf8',
+  metafile: true,
+  logLevel: 'warning',
+  plugins: [mermaidModule],
 });
 
 // The remote host sends this HTML in JSON. Single-quoted JS literals
@@ -233,25 +258,34 @@ if (/<\/script|<script|<!--/i.test(script)) {
   script = script.replace(/<(\/?script|!--)/gi, '\\x3C$1');
 }
 
-// Which packages ended up in the bundle (and that React, a peer dependency of the wrapper, did not).
+// Which packages ended up in the bundles (and that React and Mermaid did not enter the core editor).
 const packages = new Map();
-const [output] = Object.values(result.metafile.outputs);
-for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
-  if (!bytesInOutput) continue; // parsed but tree-shaken away, like the React wrapper
-  const parts = input.split(sep === '\\' ? /[\\/]/ : '/');
-  const at = parts.lastIndexOf('node_modules');
-  if (at < 0) continue;
-  const name = parts[at + 1].startsWith('@') ? parts[at + 1] + '/' + parts[at + 2] : parts[at + 1];
-  packages.set(name, join(here, ...parts.slice(0, at + 1), ...name.split('/')));
-}
-if ([...packages.keys()].some((name) => /^react(-dom)?$/.test(name))) throw new Error('React must not be part of the bundle');
+const collectPackages = (metafile) => {
+  const names = new Set();
+  const [output] = Object.values(metafile.outputs);
+  for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
+    if (!bytesInOutput) continue; // parsed but tree-shaken away, like the React wrapper
+    const parts = input.split(sep === '\\' ? /[\\/]/ : '/');
+    const at = parts.lastIndexOf('node_modules');
+    if (at < 0) continue;
+    const name = parts[at + 1].startsWith('@') ? parts[at + 1] + '/' + parts[at + 2] : parts[at + 1];
+    names.add(name);
+    packages.set(name, join(here, ...parts.slice(0, at + 1), ...name.split('/')));
+  }
+  return names;
+};
+const editorPackages = collectPackages(result.metafile);
+collectPackages(mermaidResult.metafile);
+if ([...editorPackages].some((name) => /^react(-dom)?$/.test(name))) throw new Error('React must not be part of the bundle');
+if (editorPackages.has('@mermaid-js/tiny')) throw new Error('Mermaid must not be bundled into the core note editor');
 
 const editorCss = readFileSync(join(here, 'node_modules', '@atomic-editor', 'editor', 'dist', 'styles', 'inline-preview.css'), 'utf8');
 const { code: css } = await transform(editorCss, { loader: 'css', minify: true });
 if (/<\/style/i.test(css)) throw new Error('the editor styles contain a style end tag');
 
 const banner = '/* Built from scripts/editor. See THIRD_PARTY_NOTICES.md. */';
-let page = readFileSync(pagePath, 'utf8');
+const originalPage = readFileSync(pagePath, 'utf8');
+let page = originalPage;
 const swap = (pattern, block, anchor) => {
   if (pattern.test(page)) {
     page = page.replace(pattern, () => block);
@@ -267,7 +301,9 @@ const resourceBytes = Buffer.byteLength(JSON.stringify(page));
 if (resourceBytes > 4 * 1024 * 1024 - 64 * 1024) {
   throw new Error(`The workbench exceeds the remote MCP Apps resource budget (${resourceBytes} bytes)`);
 }
-writeFileSync(pagePath, page);
+const mermaidVendor = `${banner}\n${mermaidResult.outputFiles[0].text}`;
+const mermaidVendorBuffer = Buffer.from(mermaidVendor, 'utf8');
+const mermaidVendorSha256 = createHash('sha256').update(mermaidVendorBuffer).digest('hex');
 
 // Package list for the notices file.
 const rows = [];
@@ -288,9 +324,9 @@ const section = [
   '',
   '笔记的实时预览编辑器由 [@atomic-editor/editor](https://github.com/kenforthewin/atomic-editor)（Obsidian 风格的实时预览）和 [CodeMirror 6](https://codemirror.net/) 组成。它们由 `scripts/editor` 打包后内联进 `ui/page.html`，依赖版本由 `scripts/editor/package-lock.json` 锁定。重新生成：`cd scripts/editor && npm ci --ignore-scripts && npm run build`。',
   '',
-  '编辑器和 Markdown 预览共用 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器，同样随工作台打包。',
+  `本机侧栏工作台按需加载独立打包的 [Mermaid Tiny](https://mermaid.js.org/config/usage.html#tiny-mermaid) 渲染器（\`ui/mermaid-vendor.js\`，SHA-256: \`${mermaidVendorSha256}\`），不再内联进单文件 \`ui/page.html\`。`,
   '',
-  '打包进页面的包：',
+  '编辑器与侧栏 Mermaid 模块的依赖：',
   '',
   '| 包 | 版本 | 许可 |',
   '| --- | --- | --- |',
@@ -307,9 +343,28 @@ const section = [
   '',
   '<!-- editor-notices:end -->',
 ].join('\n');
-let notices = readFileSync(noticesPath, 'utf8');
+const originalNotices = readFileSync(noticesPath, 'utf8');
 const block = /<!-- editor-notices:start -->[\s\S]*<!-- editor-notices:end -->/;
-notices = block.test(notices) ? notices.replace(block, () => section) : notices.trimEnd() + '\n\n' + section + '\n';
-writeFileSync(noticesPath, notices);
-await import('../build-local-workbench.mjs');
-console.log(`built note editor: ${(script.length / 1024).toFixed(0)} KB script, ${(css.length / 1024).toFixed(0)} KB styles, ${packages.size} packages`);
+const notices = block.test(originalNotices)
+  ? originalNotices.replace(block, () => section)
+  : originalNotices.trimEnd() + '\n\n' + section + '\n';
+if (checkOnly) {
+  const verify = (filePath, expected) => {
+    let actual = null;
+    try { actual = readFileSync(filePath); } catch { /* missing */ }
+    const expectedBuffer = Buffer.isBuffer(expected) ? expected : Buffer.from(expected, 'utf8');
+    if (!actual || !actual.equals(expectedBuffer)) {
+      throw new Error(`${relative(vault, filePath)} is stale. Run: npm --prefix scripts/editor run build`);
+    }
+  };
+  verify(pagePath, page);
+  verify(mermaidVendorPath, mermaidVendorBuffer);
+  verify(noticesPath, notices);
+  await import('../build-local-workbench.mjs');
+} else {
+  writeFileSync(pagePath, page);
+  writeFileSync(mermaidVendorPath, mermaidVendorBuffer);
+  writeFileSync(noticesPath, notices);
+  await import('../build-local-workbench.mjs');
+  console.log(`built note editor: ${(script.length / 1024).toFixed(0)} KB script, ${(css.length / 1024).toFixed(0)} KB styles, ${(mermaidVendorBuffer.length / 1024).toFixed(0)} KB mermaid-vendor, ${(Buffer.byteLength(page) / 1024).toFixed(0)} KB page.html (${(resourceBytes / 1024).toFixed(0)} KB JSON), ${packages.size} packages`);
+}

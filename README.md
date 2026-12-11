@@ -48,19 +48,20 @@ scripts/
 
 依赖方向为 `tools/` → `lib/`。收件箱与伙伴文件夹规则只在 `node/lib/companion.cjs` 实现。
 
-运行测试：
+运行测试（在仓库根目录执行）：
 
 ```bash
-node --test tests/worker.test.cjs
+npm --prefix scripts/editor ci --ignore-scripts && npm --prefix scripts/editor run check
+node --test tests/worker.test.cjs tests/workbench-page.test.cjs
 ```
 
-改动编辑器（`scripts/editor/src`）后重新生成页面里的编辑器：
+改动编辑器（`scripts/editor/src`）后重新生成页面里的编辑器与 `ui/mermaid-vendor.js`：
 
 ```bash
-cd scripts/editor && npm ci --ignore-scripts && npm run build
+npm --prefix scripts/editor ci --ignore-scripts && npm --prefix scripts/editor run build
 ```
 
-修改 `ui/page.html` 后运行 `node scripts/build-local-workbench.mjs`，确保本机页面与 MCP 工作台同步。
+修改 `ui/page.html` 后运行 `node scripts/build-local-workbench.mjs`，或用 `npm --prefix scripts/editor run check`（`node scripts/editor/build.mjs --check`）核对所有生成产物一致。
 
 打包：在 Cindy 中调用 `ghost_forge_pack({ dir: "<绝对路径>/obsidian-vault" })`。
 

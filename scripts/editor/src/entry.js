@@ -33,7 +33,7 @@ import {
   wikiLinks,
 } from '@atomic-editor/editor';
 import { mermaidEditor } from './mermaid-editor.js';
-export { createMermaidPreview, isMermaidFence, setMermaidTheme } from './mermaid.js';
+export { createMermaidPreview, isMermaidFence, setMermaidLabels, setMermaidLoader, setMermaidTheme } from './mermaid.js';
 export { tableBreakAt } from './table-inline.js';
 
 // Syntax highlighters for fenced code blocks (uses bundled Lezer parsers + lightweight stream grammars).

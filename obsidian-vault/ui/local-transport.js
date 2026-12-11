@@ -4,6 +4,9 @@ const receiptKey = 'obsidian-local-workbench-pending-write-v1';
 
 export class LocalWorkbench {
   supportsExternalImages = true;
+  loadMermaid() {
+    return import('./mermaid-vendor.js').then((module) => module.default);
+  }
   #channel = new BroadcastChannel(channelName);
   #settingsChannel = new BroadcastChannel('obsidian-vault');
   #pending = new Map();

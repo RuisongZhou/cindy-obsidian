@@ -29,9 +29,11 @@ function findChrome() {
 
 // The page normally talks to the plugin through a same-origin channel. Here it talks to this test server,
 // which hands every tool call to the real worker and remembers it.
-const transport = `
+const buildLocalTransport = (mermaidBody = 'return ProductionLocalWorkbench.prototype.loadMermaid.call(this);') => `
+import { LocalWorkbench as ProductionLocalWorkbench } from './local-transport-prod.js';
 export class LocalWorkbench {
   supportsExternalImages = true;
+  loadMermaid() { ${mermaidBody} }
   #context = { locale: 'en' };
   async connect() {
     const status = await this.#call('vault_status', {});
@@ -39,6 +41,10 @@ export class LocalWorkbench {
     this.ontoolresult?.({ structuredContent: { status: status.structuredContent, initialNote: { path: 'Plan.md' } } });
   }
   constructor() {
+    window.__setHostLocale = (locale) => {
+      this.#context = { ...this.#context, locale };
+      this.onhostcontextchanged?.();
+    };
     // The test reads the page from here instead of waiting on the browser's own clock.
     setInterval(() => fetch('/dom', { method: 'POST', body: document.documentElement.outerHTML }), 150);
   }
@@ -55,9 +61,60 @@ export class LocalWorkbench {
 }
 `;
 
-async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload = '') {
+const mockExtApps = `
+export class App {
+  #context = { locale: 'en' };
+  constructor() {
+    window.__setHostLocale = (locale) => {
+      this.#context = { ...this.#context, locale };
+      this.onhostcontextchanged?.();
+    };
+    setInterval(() => fetch('/dom', { method: 'POST', body: document.documentElement.outerHTML }), 150);
+  }
+  async connect() {
+    const status = await this.#call('vault_status', {});
+    this.ontoolresult?.({ structuredContent: { status: status.structuredContent, initialNote: { path: 'Plan.md' } } });
+  }
+  getHostContext() { return this.#context; }
+  async #call(tool, args) {
+    const reply = await fetch('/rpc', { method: 'POST', body: JSON.stringify({ tool, args }) });
+    const { result, error } = await reply.json();
+    return error ? { isError: true, structuredContent: { ok: false, ...error } } : { structuredContent: result };
+  }
+  callServerTool({ name, arguments: args }) { return this.#call(name, args); }
+  async openLink() {}
+}
+`;
+
+async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload = '', { mode = 'local', mermaidBody } = {}) {
   const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-page-'));
-  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  let browser = null;
+  let closed = null;
+  let server = null;
+  let child = null;
+  let exited = null;
+  // Shut down Chrome, HTTP server, and worker in reverse order before deleting the fixture directory.
+  t.after(async () => {
+    try {
+      if (browser && browser.exitCode === null && browser.signalCode === null) {
+        browser.kill();
+        await closed;
+      }
+    } finally {
+      try {
+        if (server) await new Promise((resolve) => server.close(resolve));
+      } finally {
+        try {
+          if (child && child.exitCode === null && child.signalCode === null) {
+            child.stdin.end();
+            await exited;
+          }
+        } finally {
+          await fs.rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        }
+      }
+    }
+  });
   const vault = path.join(fixture, 'vault');
   await fs.mkdir(vault);
   await fs.writeFile(path.join(vault, 'Plan.md'), '# 计划\n\n第一段\n');
@@ -70,12 +127,11 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
     await fs.writeFile(preloadPath, workerPreload);
     nodeOptions.push('--require', preloadPath);
   }
-  const child = spawn(process.execPath, [...nodeOptions, worker], {
+  child = spawn(process.execPath, [...nodeOptions, worker], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_STATE_HOME: home },
   });
-  const exited = once(child, 'exit');
-  t.after(async () => { child.stdin.end(); await exited; });
+  exited = once(child, 'exit');
   const replies = new Map();
   createInterface({ input: child.stdout }).on('line', (line) => {
     const response = JSON.parse(line);
@@ -84,6 +140,7 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
   });
   let next = 0;
   const calls = [];
+  const requests = [];
   let dom = '';
   async function rpc(method, params = {}) {
     const id = ++next;
@@ -96,7 +153,7 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
   }
   const afterCall = await prepare({ vault, rpc });
 
-  const server = http.createServer(async (request, response) => {
+  server = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://x');
     try {
       if (url.pathname === '/rpc') {
@@ -114,8 +171,27 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
         for await (const chunk of request) dom += chunk;
         response.end();
       } else if (url.pathname === '/ui/local-transport.js') {
-        response.setHeader('content-type', 'text/javascript').end(transport + '\n' + pageScript);
-      } else if (['/ui/local-bootstrap.js', '/ui/local-workbench.js', '/ui/local-workbench.html'].includes(url.pathname)) {
+        requests.push(url.pathname);
+        response.setHeader('content-type', 'text/javascript').end(buildLocalTransport(mermaidBody) + '\n' + pageScript);
+      } else if (url.pathname === '/ui/local-transport-prod.js') {
+        requests.push(url.pathname);
+        const file = await fs.readFile(path.join(ui, 'local-transport.js'));
+        response.setHeader('content-type', 'text/javascript').end(file);
+      } else if (url.pathname === '/ui/mock-ext-apps.js') {
+        requests.push(url.pathname);
+        response.setHeader('content-type', 'text/javascript').end(mockExtApps);
+      } else if (url.pathname === '/ui/test-probe.js') {
+        requests.push(url.pathname);
+        response.setHeader('content-type', 'text/javascript').end(pageScript);
+      } else if (url.pathname === '/ui/page.html') {
+        requests.push(url.pathname);
+        let html = await fs.readFile(path.join(ui, 'page.html'), 'utf8');
+        const importMap = '<script type="importmap">{"imports":{"@modelcontextprotocol/ext-apps":"/ui/mock-ext-apps.js"}}</script>\n';
+        html = html.replace('<head>\n', '<head>\n' + importMap);
+        if (pageScript) html = html.replace('</body>', '<script type="module" src="/ui/test-probe.js"></script>\n</body>');
+        response.setHeader('content-type', 'text/html').end(html);
+      } else if (['/ui/local-bootstrap.js', '/ui/local-workbench.js', '/ui/local-workbench.html', '/ui/mermaid-vendor.js'].includes(url.pathname)) {
+        requests.push(url.pathname);
         const file = await fs.readFile(path.join(ui, path.basename(url.pathname)));
         if (url.pathname.endsWith('.html')) {
           response.setHeader('content-security-policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:");
@@ -131,14 +207,13 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
     }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
 
-  const browser = spawn(chrome, [
+  const entryUrl = mode === 'mcp' ? '/ui/page.html' : '/ui/local-workbench.html';
+  browser = spawn(chrome, [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--user-data-dir=' + path.join(fixture, 'chrome'),
-    `http://127.0.0.1:${server.address().port}/ui/local-workbench.html`,
+    `http://127.0.0.1:${server.address().port}${entryUrl}`,
   ], { stdio: 'ignore' });
-  const closed = once(browser, 'exit');
-  t.after(async () => { browser.kill(); await closed; });
+  closed = once(browser, 'exit');
 
   // Wait until the page has asked for the changes, then give it a moment to draw them.
   const deadline = Date.now() + 30000;
@@ -147,6 +222,7 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
   const pill = /<div[^>]*id="change-pill"[^>]*>/.exec(dom)?.[0] ?? '';
   return {
     calls,
+    requests,
     shown: Boolean(pill) && !/class="[^"]*\bhidden\b/.test(pill),
     label: /id="change-pill-label"[^>]*>([^<]*)</.exec(dom)?.[1] ?? '',
     dom,
@@ -474,7 +550,194 @@ test('Mermaid diagrams fit narrow panes, resize, and fall back to source in ever
   await page.waitFor(/data-mermaid-daily-resize="yes"/);
   await page.waitFor(/data-mermaid-theme="updated"/);
   await page.waitFor(/data-mermaid-narrower="fits"/);
+  assert.ok(page.requests.includes('/ui/mermaid-vendor.js'), 'Mermaid vendor chunk is loaded on demand');
   assert.equal(saveRequests, 0, 'viewing and editing focus do not change the Markdown');
+});
+
+test('notes without Mermaid skip mermaid-vendor and real MCP page.html falls back with live locale updates', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const plainPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\nPlain Markdown without diagrams.\n');
+  }, `
+    const tick = setInterval(() => {
+      if (document.querySelector('#doc .cm-content')?.textContent.includes('Plain Markdown without diagrams.')) {
+        document.body.dataset.plainLoaded = 'yes';
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await plainPage.waitFor(/data-plain-loaded="yes"/);
+  assert.ok(!plainPage.requests.includes('/ui/mermaid-vendor.js'), 'plain notes must not fetch mermaid-vendor.js');
+
+  const diagram = ['```mermaid', 'flowchart LR', 'A[Start] --> B[End]', '```'].join('\n');
+  let saveRequests = 0;
+  const mcpPage = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + diagram + '\n');
+    await rpc('daily_note', { action: 'append', content: diagram, timestamp: false });
+    return (tool, args, reply) => {
+      if (tool === 'save_note_source') saveRequests++;
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: diagram } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    let step = 0;
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (step === 0 && editor?.querySelector('.mermaid-notice')?.textContent.includes('sidebar workbench') &&
+          editor.querySelector('.mermaid-edit')?.textContent === 'Edit source' &&
+          editor.querySelector('.mermaid-preview code')?.textContent.includes('A[Start]')) {
+        document.body.dataset.mcpFallbackEn = 'shown';
+        window.__setHostLocale('zh-CN');
+        step++;
+      } else if (step === 1 && editor?.querySelector('.mermaid-notice')?.textContent.includes('侧栏工作台') &&
+          editor.querySelector('.mermaid-edit')?.textContent === '编辑源码') {
+        document.body.dataset.mcpFallbackZh = 'updated';
+        editor.querySelector('.mermaid-edit').click();
+        step++;
+      } else if (step === 2 && editor?.querySelector('.cm-line.cm-atomic-fenced-code')?.textContent.includes('mermaid')) {
+        document.body.dataset.mcpFallbackEdit = 'source';
+        document.querySelector('#btn-ask').click();
+        step++;
+      } else if (step === 3 && !document.querySelector('#btn-ask-send').disabled) {
+        document.querySelector('#ask-input').value = 'Explain diagram';
+        document.querySelector('#ask-form').requestSubmit();
+        step++;
+      } else if (step === 4 && document.querySelector('#ask-sheet .mermaid-notice')?.textContent.includes('侧栏工作台') &&
+          document.querySelector('#ask-sheet .mermaid-preview code')?.textContent.includes('A[Start]')) {
+        document.body.dataset.mcpFallbackReply = 'shown';
+        document.querySelector('#btn-ask-close').click();
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 5 && document.querySelector('#daily-body .mermaid-notice')?.textContent.includes('侧栏工作台') &&
+          document.querySelector('#daily-body .mermaid-preview code')?.textContent.includes('A[Start]')) {
+        window.__setHostLocale('en');
+        step++;
+      } else if (step === 6 && document.querySelector('#daily-body .mermaid-notice')?.textContent.includes('sidebar workbench')) {
+        document.body.dataset.mcpFallbackDaily = 'updated';
+        clearInterval(tick);
+      }
+    }, 50);
+  `, '', { mode: 'mcp' });
+  await mcpPage.waitFor(/data-mcp-fallback-en="shown"/);
+  await mcpPage.waitFor(/data-mcp-fallback-zh="updated"/);
+  await mcpPage.waitFor(/data-mcp-fallback-edit="source"/);
+  await mcpPage.waitFor(/data-mcp-fallback-reply="shown"/);
+  await mcpPage.waitFor(/data-mcp-fallback-daily="updated"/);
+  assert.ok(!mcpPage.requests.includes('/ui/mermaid-vendor.js'), 'MCP page.html must not fetch mermaid-vendor.js');
+  assert.ok(!mcpPage.requests.includes('/ui/local-workbench.js'), 'MCP page.html must not fetch local-workbench.js');
+  assert.equal(saveRequests, 0, 'MCP fallback must not dirty or save the note');
+});
+
+test('Mermaid loader recovers from incomplete/failed loads, updates alt across decode, and unblocks stalled loader swaps', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const first = ['```mermaid', 'flowchart LR', 'A[One] --> B[Two]', '```'].join('\n');
+  const second = ['```mermaid', 'sequenceDiagram', 'Alice->>Bob: Hi', '```'].join('\n');
+
+  // Same-note dual diagrams: a single transient load failure recovers automatically on bounded retry.
+  const sameNoteRetryPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + first + '\n\n' + second + '\n');
+  }, `
+    const tick = setInterval(() => {
+      const images = [...document.querySelectorAll('#doc .mermaid-preview img')];
+      if (images.length === 2 && images.every((img) => img.naturalWidth > 0)) {
+        document.body.dataset.mermaidSameNoteRetry = 'rendered';
+        clearInterval(tick);
+      }
+    }, 50);
+  `, '', {
+    mermaidBody: `
+      window.__mermaidLoadCalls = (window.__mermaidLoadCalls || 0) + 1;
+      if (window.__mermaidLoadCalls === 1) return Promise.reject(new Error('transient load error'));
+      return ProductionLocalWorkbench.prototype.loadMermaid.call(this);
+    `,
+  });
+  await sameNoteRetryPage.waitFor(/data-mermaid-same-note-retry="rendered"/);
+
+  // Persistent failure across both attempts (incomplete module + reject) shows error, then recovers across all views when a later load succeeds; locale switch during decode updates alt.
+  const retryPage = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + first + '\n');
+    await rpc('daily_note', { action: 'append', content: second, timestamp: false });
+    return (tool, args, reply) => {
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: second } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    const origDecode = HTMLImageElement.prototype.decode;
+    let interceptedDecode = false;
+    HTMLImageElement.prototype.decode = function (...args) {
+      if (!interceptedDecode && this.src?.startsWith('data:image/svg+xml')) {
+        interceptedDecode = true;
+        return new Promise((resolve, reject) => {
+          window.__setHostLocale('zh-CN');
+          setTimeout(() => origDecode.apply(this, args).then(resolve, reject), 30);
+        });
+      }
+      return origDecode.apply(this, args);
+    };
+    let step = 0;
+    const tick = setInterval(() => {
+      if (step === 0 && document.querySelector('#doc .mermaid-error')) {
+        // Calls 1 (incomplete module) & 2 (bounded auto-retry reject) left #doc in loadFailed state; Daily triggers call 3 which succeeds and must auto-retry #doc too.
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 1) {
+        const noteImg = document.querySelector('#doc .mermaid-preview img');
+        const dailyImg = document.querySelector('#daily-body .mermaid-preview img');
+        if (noteImg?.naturalWidth > 0 && dailyImg?.naturalWidth > 0 &&
+            [noteImg, dailyImg].every((img) => img.alt === 'Mermaid 图表')) {
+          document.body.dataset.mermaidRetryBoth = 'rendered';
+          clearInterval(tick);
+        }
+      }
+    }, 50);
+  `, '', {
+    mermaidBody: `
+      window.__mermaidLoadCalls = (window.__mermaidLoadCalls || 0) + 1;
+      if (window.__mermaidLoadCalls === 1) return Promise.resolve({ render: async () => ({ svg: '<svg/>' }) });
+      if (window.__mermaidLoadCalls === 2) return Promise.reject(new Error('transient load error'));
+      return ProductionLocalWorkbench.prototype.loadMermaid.call(this);
+    `,
+  });
+  await retryPage.waitFor(/data-mermaid-retry-both="rendered"/);
+
+  // Stalled loader swap: wait until Loader A has actually entered and is pending, then replace it with working Loader B.
+  const swapPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + first + '\n');
+  }, `
+    let phase = 0;
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (phase === 0 && editor?.querySelector('.mermaid-notice')) {
+        phase = 1;
+        window.NoteEditorBundle.setMermaidLoader(() => {
+          window.__stalledLoaderEntered = true;
+          return new Promise(() => {});
+        });
+      } else if (phase === 1 && window.__stalledLoaderEntered) {
+        phase = 2;
+        window.NoteEditorBundle.setMermaidLoader(() => import('/ui/mermaid-vendor.js').then((m) => m.default));
+      } else if (phase === 2) {
+        const img = editor?.querySelector('.mermaid-preview img');
+        if (img && img.naturalWidth > 0) {
+          document.body.dataset.mermaidSwapUnblocked = 'rendered';
+          clearInterval(tick);
+        }
+      }
+    }, 50);
+  `, '', { mode: 'mcp' });
+  await swapPage.waitFor(/data-mermaid-swap-unblocked="rendered"/);
 });
 
 test('table cells wrap in narrow panes and extra columns scroll within the table', { skip: !chrome && 'no Chrome found' }, async (t) => {
