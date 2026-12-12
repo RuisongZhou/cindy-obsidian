@@ -23,7 +23,7 @@ const {
 } = require('../lib/markdown.cjs');
 const { noteTitleFromMarkdown, safeFileStem } = require('../lib/note-names.cjs');
 const { normalizeRelPath, relativeFolder, resolveSafeVaultTarget } = require('../lib/paths.cjs');
-const { atomicWriteUtf8File, ensureSafeParentDirs, readStrictUtf8File } = require('../lib/vault-files.cjs');
+const { assertRevision, fileRevision, atomicWriteUtf8File, ensureSafeParentDirs, readStrictUtf8File } = require('../lib/vault-files.cjs');
 const { invalidateVaultCache } = require('../lib/vault-index.cjs');
 const { resolveVault, vaultRef } = require('../lib/vaults.cjs');
 const { withWriteLock } = require('../lib/write-lock.cjs');
@@ -36,15 +36,18 @@ const handlers = {
     const targetInfo = resolveSafeVaultTarget(vault.path, params.path, { requiredExt });
     assertVaultWritable(vault, targetInfo, params.settings);
     let mtimeMs = null;
+    let revision;
     if (targetInfo.exists) {
       const st = await fsp.lstat(targetInfo.abs);
       mtimeMs = st.mtimeMs;
+      revision = fileRevision(st);
     }
     return {
       vault: vaultRef(vault),
       path: targetInfo.rel,
       exists: targetInfo.exists,
       mtimeMs,
+      revision,
     };
   },
 
@@ -57,7 +60,7 @@ const handlers = {
     return getWriteReceipt(vault, params.method, params.idempotencyKey);
   },
 
-  async write_note(params = {}) {
+  async write_note(params = {}, captureHash) {
     const { vault } = resolveVault(params);
     const mode = params.mode || 'create';
     if (mode === 'delete') {
@@ -123,6 +126,9 @@ const handlers = {
     const companion = mode === 'create' ? normalizeCompanion(params._companion) : null;
     if (companion?.folder) {
       const original = normalizeRelPath(params.path, '.md');
+      if (original.split('/').includes('..')) {
+        throw makeError('INVALID_PATH', '伙伴笔记路径不能包含上级目录。');
+      }
       const redirected = companionFolderTarget(original, companion, params.settings);
       if (redirected) {
         requestedPath = redirected;
@@ -138,7 +144,7 @@ const handlers = {
       const { previous, commit } = await prepareWrite(vault, 'write_note', params.idempotencyKey, {
         rel: targetInfo.rel, mode, heading: params.heading, headingPath: params.headingPath, blockId: params.blockId,
         content: params.content, frontmatter: incomingFm,
-      });
+      }, captureHash);
       if (previous) return previous;
 
       const freshTarget = resolveSafeVaultTarget(vault.path, targetInfo.rel, { requiredExt: '.md' });
@@ -151,14 +157,20 @@ const handlers = {
 
       const incomingContent = typeof params.content === 'string' ? params.content : '';
       let origRaw = '';
+      if (!freshTarget.exists && params.expectedMtimeMs != null) {
+        throw makeError('WRITE_CONFLICT', '目标已被删除或移走。');
+      }
       let origBom = false;
+      let expectedRevision;
       let origMtimeMs = params.expectedMtimeMs !== undefined && params.expectedMtimeMs !== null ? Number(params.expectedMtimeMs) : null;
       if (freshTarget.exists) {
         const readRes = await readStrictUtf8File(freshTarget.abs);
         origRaw = readRes.text;
         origBom = readRes.hasBom;
+        expectedRevision = fileRevision(readRes.stat);
+        assertRevision(readRes.stat, params.expectedRevision);
         if (origMtimeMs === null) origMtimeMs = readRes.stat.mtimeMs;
-        else if (Math.abs(readRes.stat.mtimeMs - origMtimeMs) > 1) {
+        else if (readRes.stat.mtimeMs !== origMtimeMs) {
           throw makeError('WRITE_CONFLICT', '笔记在确认期间已被外部修改，已中止覆盖。');
         }
       }
@@ -212,6 +224,7 @@ const handlers = {
         const bytesWritten = await atomicWriteUtf8File(vault.path, freshTarget, finalRaw, {
           createOnly: mode === 'create',
           expectedMtimeMs: freshTarget.exists ? origMtimeMs : null,
+          expectedRevision,
           preserveBom: origBom,
         });
         invalidateVaultCache(vault.path);
@@ -263,19 +276,22 @@ const handlers = {
       }
       const current = await readStrictUtf8File(freshTarget.abs);
       // Checked before the receipt is claimed, so a conflict leaves the request number reusable.
-      if (Math.abs(current.stat.mtimeMs - expectedMtimeMs) > 1) {
+      assertRevision(current.stat, params.expectedRevision);
+      if (current.stat.mtimeMs !== expectedMtimeMs) {
         throw makeError('WRITE_CONFLICT', '这篇笔记在你编辑期间被其他程序修改过，没有保存。');
       }
       return commit(async () => {
         const bytesWritten = await atomicWriteUtf8File(vault.path, freshTarget, params.content, {
           createOnly: false,
           expectedMtimeMs,
+          expectedRevision: fileRevision(current.stat),
           preserveBom: current.hasBom,
         });
         invalidateVaultCache(vault.path);
         const afterStat = await fsp.lstat(freshTarget.abs);
         return {
           action: 'edited',
+          revision: fileRevision(afterStat),
           vault: vaultRef(vault),
           path: freshTarget.rel,
           bytesWritten,
@@ -301,13 +317,15 @@ const handlers = {
         throw makeError('NOTE_NOT_FOUND', '要移入回收站的笔记 "' + freshTarget.rel + '" 不存在。');
       }
       const curStat = await fsp.lstat(freshTarget.abs);
-      if (params.expectedMtimeMs !== undefined && params.expectedMtimeMs !== null && Math.abs(curStat.mtimeMs - Number(params.expectedMtimeMs)) > 1) {
+      assertRevision(curStat, params.expectedRevision);
+      if (params.expectedMtimeMs !== undefined && params.expectedMtimeMs !== null && curStat.mtimeMs !== Number(params.expectedMtimeMs)) {
         throw makeError('WRITE_CONFLICT', '笔记在确认前已被外部修改，已取消移入回收站。');
       }
       const trashRel = '.trash/' + freshTarget.rel.replace(/\//g, '__').replace(/\.md$/i, '') + '.' + Date.now() + '-' + crypto.randomBytes(3).toString('hex') + '.md';
       const trashTarget = resolveSafeVaultTarget(vault.path, trashRel, { requiredExt: '.md', allowProtectedRoot: '.trash' });
       await ensureSafeParentDirs(vault.path, trashTarget.segments);
       return commit(async () => {
+        assertRevision(await fsp.lstat(freshTarget.abs), fileRevision(curStat));
         const fh = await fsp.open(trashTarget.abs, 'wx', 0o600);
         await fh.close();
         await fsp.rename(freshTarget.abs, trashTarget.abs);
@@ -342,7 +360,7 @@ const handlers = {
       const readRes = await readStrictUtf8File(freshTarget.abs);
       let origMtimeMs = params.expectedMtimeMs !== undefined && params.expectedMtimeMs !== null ? Number(params.expectedMtimeMs) : null;
       if (origMtimeMs === null) origMtimeMs = readRes.stat.mtimeMs;
-      else if (Math.abs(readRes.stat.mtimeMs - origMtimeMs) > 1) {
+      else if (readRes.stat.mtimeMs !== origMtimeMs) {
         throw makeError('WRITE_CONFLICT', '笔记在预览或读取后已被外部修改，已中止替换。');
       }
 
@@ -360,6 +378,7 @@ const handlers = {
         const bytesWritten = await atomicWriteUtf8File(vault.path, freshTarget, finalRaw, {
           createOnly: false,
           expectedMtimeMs: origMtimeMs,
+          expectedRevision: fileRevision(readRes.stat),
           preserveBom: readRes.hasBom,
         });
         invalidateVaultCache(vault.path);
@@ -414,6 +433,7 @@ const handlers = {
       const bytesWritten = await atomicWriteUtf8File(vault.path, freshTarget, finalRaw, {
         createOnly: false,
         expectedMtimeMs: readRes.stat.mtimeMs,
+        expectedRevision: fileRevision(readRes.stat),
         preserveBom: readRes.hasBom,
       });
       invalidateVaultCache(vault.path);
@@ -444,9 +464,12 @@ const handlers = {
     const folder = relativeFolder(typeof requested === 'string' ? requested.trim() : '');
     const key = typeof params.idempotencyKey === 'string' ? params.idempotencyKey.trim() : '';
     const vaultInfo = vaultRef(vault);
+    // The generated timestamp and next available filename can change between attempts.
+    const captureHash = key && crypto.createHash('sha256')
+      .update(JSON.stringify([folder, params.companionId, params.title, content])).digest('hex');
     if (key) {
       // A repeated request returns the note it already created instead of a second copy.
-      const receipt = await getWriteReceipt(vault, 'write_note', key);
+      const receipt = await getWriteReceipt(vault, 'write_note', key, captureHash);
       if (receipt.state === 'saved') return { action: 'already-saved', vault: vaultInfo, path: receipt.path, replayed: true };
       if (receipt.state === 'unconfirmed') {
         throw makeError('WRITE_OUTCOME_UNKNOWN', '无法确认上次保存是否完成。请先在知识库中核对' + (receipt.path ? '「' + receipt.path + '」' : '目标笔记') + '，避免重复保存。');
@@ -466,7 +489,7 @@ const handlers = {
           content,
           ...(params.frontmatter ? { frontmatter: params.frontmatter } : {}),
           ...(key ? { idempotencyKey: key } : {}),
-        });
+        }, captureHash);
       } catch (err) {
         if (err?.code !== 'NOTE_ALREADY_EXISTS') throw err;
       }

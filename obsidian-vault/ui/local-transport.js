@@ -77,7 +77,8 @@ export class LocalWorkbench {
   async savePreferences(patch) {
     try {
       const res = await fetch('/kv');
-      const latest = res.ok ? await res.json() : {};
+      if (!res.ok) return;
+      const latest = await res.json();
       if (!latest || typeof latest !== 'object' || Array.isArray(latest)) return;
       if (typeof patch?.fontSize === 'string') latest.font_size = patch.fontSize;
       if (typeof patch?.fontWeight === 'string') latest.font_weight = patch.fontWeight;

@@ -3,7 +3,7 @@
 const path = require('node:path');
 const { makeError } = require('../lib/errors.cjs');
 const { resolveSafeVaultTarget } = require('../lib/paths.cjs');
-const { atomicWriteUtf8File, readStrictUtf8File } = require('../lib/vault-files.cjs');
+const { assertRevision, fileRevision, atomicWriteUtf8File, readStrictUtf8File } = require('../lib/vault-files.cjs');
 const { invalidateVaultCache, scanVaultIndex } = require('../lib/vault-index.cjs');
 const { resolveVault, vaultRef } = require('../lib/vaults.cjs');
 const { withWriteLock } = require('../lib/write-lock.cjs');
@@ -128,13 +128,19 @@ const handlers = {
       }
 
       let baseDoc = { nodes: [], edges: [] };
+      if (!freshTarget.exists && params.expectedMtimeMs != null) {
+        throw makeError('WRITE_CONFLICT', '目标已被删除或移走。');
+      }
       let origBom = false;
+      let expectedRevision;
       let origMtimeMs = params.expectedMtimeMs !== undefined && params.expectedMtimeMs !== null ? Number(params.expectedMtimeMs) : null;
       if (freshTarget.exists) {
         const r = await readStrictUtf8File(freshTarget.abs);
         origBom = r.hasBom;
+        expectedRevision = fileRevision(r.stat);
+        assertRevision(r.stat, params.expectedRevision);
         if (origMtimeMs === null) origMtimeMs = r.stat.mtimeMs;
-        else if (Math.abs(r.stat.mtimeMs - origMtimeMs) > 1) {
+        else if (r.stat.mtimeMs !== origMtimeMs) {
           throw makeError('WRITE_CONFLICT', '白板在确认期间已被外部修改，已中止保存。');
         }
         if (normalizedAction === 'upsert') {
@@ -205,6 +211,7 @@ const handlers = {
       await atomicWriteUtf8File(vault.path, freshTarget, payload, {
         createOnly: normalizedAction === 'create',
         expectedMtimeMs: freshTarget.exists ? origMtimeMs : null,
+        expectedRevision,
         preserveBom: origBom,
       });
       invalidateVaultCache(vault.path);

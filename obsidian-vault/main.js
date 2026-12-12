@@ -36,7 +36,8 @@ async function patchSettings(patchObj) {
   if (!resGet.ok) {
     throw new Error('读取插件设置存储失败 (HTTP ' + resGet.status + ')');
   }
-  const current = (await resGet.json()) || {};
+  const current = await resGet.json();
+  if (!isPlainObject(current)) throw new Error('无法读取现有设置，本次修改已取消。');
   const next = { ...current };
   const patch = typeof patchObj === 'function' ? patchObj(current) : patchObj;
   for (const [k, v] of Object.entries(patch || {})) {
@@ -93,11 +94,11 @@ async function resolveCompanionFolders(companions, settings) {
 }
 
 // The host resolves only a partner's main conversation to that partner; other sessions return null.
-async function companionForSession(sessionId) {
+async function companionForSession(sessionId, forSave = false) {
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200 || companionLookupDenied ||
       typeof cindy.targets?.resolve !== 'function') return null;
   const cached = companionCache.get(sessionId);
-  if (cached && Date.now() - cached.at < 60000) return cached.value;
+  if (!forSave && cached && Date.now() - cached.at < 60000) return cached.value;
   let value = null;
   try {
     const target = await cindy.targets.resolve({ session: sessionId });
@@ -107,6 +108,11 @@ async function companionForSession(sessionId) {
   } catch (err) {
     // Do not ask again after a refusal; saves fall back to the inbox.
     if (err?.code === 'PERMISSION_DENIED') companionLookupDenied = true;
+    // A disconnected host is not evidence that this is an ordinary inbox conversation.
+    if (forSave && !['PERMISSION_DENIED', 'TARGET_UNAVAILABLE'].includes(err?.code)) {
+      throw Object.assign(new Error('未能确认伙伴文件夹，请在恢复连接后重试。'), { writeNotCommitted: true });
+    }
+    return null;
   }
   companionCache.set(sessionId, { at: Date.now(), value });
   if (companionCache.size > 200) companionCache.delete(companionCache.keys().next().value);
@@ -123,8 +129,8 @@ async function changeActor(sessionContext, msg) {
   return partner ? { kind: 'partner', id: partner.id, name: partner.name } : { kind: 'agent' };
 }
 
-async function companionContext(sessionId, settings) {
-  const companion = await companionForSession(sessionId);
+async function companionContext(sessionId, settings, forSave = false) {
+  const companion = await companionForSession(sessionId, forSave);
   if (!companion) return null;
   const { companions: [{ folder }] } = await resolveCompanionFolders([companion], settings || await getSettings());
   return folder ? { id: companion.id, name: companion.name, folder } : null;
@@ -565,18 +571,19 @@ async function handleCardAction(msg) {
 }
 
 async function registerVault(callId, picked, reply = sendSuccess) {
-  const latest = await getSettings(true);
-  const prevList = Array.isArray(latest.custom_vaults)
-    ? [...latest.custom_vaults]
-    : (Array.isArray(latest.customVaults) ? [...latest.customVaults] : []);
-  if (picked.path && !prevList.some((v) => (typeof v === 'string' ? v : v && v.path) === picked.path)) {
-    prevList.push({ name: picked.name || 'Vault', path: picked.path });
-  }
-  await serializeWrite(() => patchSettings({
-    default_vault: picked.path || latest.default_vault || '',
-    custom_vaults: prevList,
-    defaultVault: undefined,
-    customVaults: undefined,
+  await serializeWrite(() => patchSettings((latest) => {
+    const prevList = Array.isArray(latest.custom_vaults)
+      ? [...latest.custom_vaults]
+      : (Array.isArray(latest.customVaults) ? [...latest.customVaults] : []);
+    if (picked.path && !prevList.some((v) => (typeof v === 'string' ? v : v && v.path) === picked.path)) {
+      prevList.push({ name: picked.name || 'Vault', path: picked.path });
+    }
+    return {
+      default_vault: picked.path || latest.default_vault || '',
+      custom_vaults: prevList,
+      defaultVault: undefined,
+      customVaults: undefined,
+    };
   }));
   const statusRes = await callWorker('vault_status', { vault: picked.path, refresh: true }, callId);
   const data = statusRes.ok ? statusRes.result : { picked, scanWarning: statusRes.message };
@@ -660,11 +667,11 @@ async function handleHostMessage(msg, send) {
         return;
       }
       const settings = await getSettings(true, true);
-      const companion = await companionContext(args.sessionId, settings);
+      const companion = await companionContext(args.sessionId, settings, true);
       const res = await callWorker('capture_note', {
         vault: args.vault,
         // Without a partner folder the worker saves to the inbox.
-        ...(companion ? { folder: companion.folder } : {}),
+        ...(companion ? { folder: companion.folder, companionId: companion.id } : {}),
         title: args.title,
         content: args.content,
         frontmatter: { source: 'Cindy', created: localTimestamp(), ...(companion ? { companion: companion.name } : {}) },
@@ -916,13 +923,16 @@ async function handleHostMessage(msg, send) {
         boundPath = confirmation.path;
       }
 
-      const companion = mode === 'create' ? await companionContext(sessionContext?.session_id) : null;
+      const companion = mode === 'create' && sessionContext?.session_id
+        ? await companionContext(sessionContext.session_id, await getSettings(true, true), true) : null;
       const res = await callWorker(
         'write_note',
         {
           ...args,
           vault: boundVaultId,
           path: boundPath,
+          // Only a missing file gets past the card check. Never overwrite a file created since.
+          ...(mode === 'overwrite' ? { mode: 'create' } : {}),
           ...(companion ? { _companion: companion } : {}),
           _actor: await changeActor(sessionContext, msg),
         },
@@ -960,7 +970,7 @@ async function handleHostMessage(msg, send) {
 
       const res = await callWorker(
         'canvas_ops',
-        { ...args, ...(boundVaultId ? { vault: boundVaultId } : {}), ...(boundPath ? { path: boundPath } : {}) },
+        { ...args, ...(action === 'overwrite' ? { action: 'create' } : {}), ...(boundVaultId ? { vault: boundVaultId } : {}), ...(boundPath ? { path: boundPath } : {}) },
         callId
       );
       if (!res.ok) {

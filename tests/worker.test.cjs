@@ -675,7 +675,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.3.0');
+  assert.equal(manifest.version, '1.3.1');
   assert.equal(manifest.fileOpener, undefined);
   assert.ok(manifest.mcpApps.host.settings.every((setting) => setting.id !== 'md_open_prompt'));
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
@@ -1834,4 +1834,237 @@ test('markdown metadata scanner and range edits handle LaTeX blocks, inline esca
   assert.ok(bareUrlHtml.includes('<strong><a href="https://example.org">https://example.org</a></strong>'));
   const bracketHtml = renderMarkdownHtml('[sum $x$ or *y*]\n');
   assert.ok(bracketHtml.includes('data-math="x"') && bracketHtml.includes('<em>y</em>'));
+});
+
+test('same-time replacements invalidate editor snapshots and confirmation cards', async (t) => {
+  const { vault, request, ask, decide, read } = await confirmationFixture(t, 'obsidian-revision-');
+  const file = path.join(vault, 'Plan.md');
+  const replace = async (text) => {
+    const stamp = new Date(1700000000000);
+    await fs.writeFile(file + '.new', text);
+    await fs.utimes(file + '.new', stamp, stamp);
+    await fs.rename(file + '.new', file);
+  };
+  await replace('old');
+  const card = await ask('delete_note', { path: 'Plan.md' });
+  const first = await request('read_note_source', { path: 'Plan.md' });
+  const poll = () => request('read_note_source', { path: first.path, knownRevision: first.revision, knownSize: first.size, knownMtimeMs: first.mtimeMs });
+  assert.equal((await poll()).unchanged, true);
+  await replace('new');
+  assert.equal((await poll()).source, 'new');
+  assert.equal(await request('save_note_source', { path: first.path, content: 'mine', expectedRevision: first.revision, expectedMtimeMs: first.mtimeMs }), 'WRITE_CONFLICT');
+  assert.equal((await decide(card.confirmationId)).errorCode, 'WRITE_CONFLICT');
+  assert.equal(await read('Plan.md'), 'new');
+});
+
+test('missing overwrite targets cannot be replaced without a card if created during dispatch', async (t) => {
+  const { vault, request, read } = await confirmationFixture(t, 'obsidian-dispatch-');
+  let listener;
+  const sent = [];
+  require('node:vm').runInNewContext(await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8'), {
+    cindy: {
+      onHostMessage(handler) { listener = handler; },
+      send: async (message) => sent.push(message),
+      node: { async request({ method, params }) {
+        const result = await request(method, params);
+        if (method === 'request_confirmation') {
+          assert.equal(result.required, false);
+          await fs.writeFile(path.join(vault, result.path), 'external');
+        }
+        return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+      } },
+    },
+    fetch: async () => ({ ok: true, json: async () => ({ custom_vaults: [vault] }) }),
+  });
+  for (const [tool, args] of [['write_note', { path: 'New.md', mode: 'overwrite', content: 'mine' }],
+    ['canvas_ops', { path: 'New.canvas', action: 'overwrite', nodes: [] }]]) {
+    await listener({ type: 'tool-call', tool, args, callId: 'dispatch' });
+    assert.equal(await read(args.path), 'external');
+    assert.equal(sent.at(-1).result.isError, true);
+  }
+});
+
+test('partner defaults cannot traverse into another folder and foreign paths are rejected', async (t) => {
+  const { request } = await confirmationFixture(t, 'obsidian-defaults-');
+  const create = (name) => request('write_note', { path: name, content: 'draft', _companion: { id: 'a', folder: '伙伴/A' } });
+  assert.equal(await create('Inbox/../B/test.md'), 'INVALID_PATH');
+  assert.equal(await create('C:\\Users\\other\\draft.md'), 'INVALID_PATH');
+  assert.equal(await create('\\\\MBP\\Share\\file.md'), 'INVALID_PATH');
+  assert.equal((await create('Inbox\\sub\\note.md')).path, '伙伴/A/sub/note.md');
+  assert.equal(await create('[[C:\\Users\\other\\draft.md]]'), 'INVALID_PATH');
+  const scoped = await request('search_notes', { folder: '伙伴\\A\\sub', query: 'draft' });
+  assert.equal(scoped.results[0].path, '伙伴/A/sub/note.md');
+  assert.equal((await create('Projects/draft.md')).path, 'Projects/draft.md');
+});
+
+test('an invalidated scan cannot publish stale results over a newer scan', async (t) => {
+  const { scanVaultIndex, invalidateVaultCache, getCachedVaultIndex } = require('../obsidian-vault/node/lib/vault-index.cjs');
+  const vault = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-race-')));
+  t.after(() => { invalidateVaultCache(vault); return fs.rm(vault, { recursive: true, force: true }); });
+  const original = fs.readdir;
+  let release;
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  t.mock.method(fs, 'readdir', async (...args) => {
+    const files = await original(...args);
+    if (args[0] === vault && !release) {
+      started();
+      await new Promise(resolve => { release = resolve; });
+    }
+    return files;
+  });
+  const old = scanVaultIndex(vault);
+  await ready;
+  await fs.writeFile(path.join(vault, 'New.md'), 'fresh');
+  invalidateVaultCache(vault);
+  const current = scanVaultIndex(vault);
+  const newer = await scanVaultIndex(vault, true);
+  release();
+  await old;
+  assert.equal((await current).notes.length, 1);
+  assert.equal(getCachedVaultIndex(vault), newer);
+});
+
+test('relative links, uppercase extensions and Unicode aliases survive incremental scans', async (t) => {
+  const { request, vault } = await confirmationFixture(t, 'obsidian-relative-');
+  await fs.mkdir(path.join(vault, 'Sub'));
+  await fs.writeFile(path.join(vault, 'Sub/A.md'), '[[../Plan.MD]]');
+  await fs.writeFile(path.join(vault, 'Plan.MD'), '---\naliases: [Café]\n---\nshared token');
+  const search = () => request('search_notes', { query: 'shared', refresh: true });
+  const [hit] = (await search()).results;
+  assert.equal(hit.title, 'Plan');
+  assert.equal(hit.backlinkCount, 1);
+  const links = await request('resolve_links', { from: 'Sub/A.md', targets: ['../Plan', 'Cafe\u0301', '../../Plan'] });
+  assert.deepEqual(links.links.map(link => link.path), ['Plan.MD', 'Plan.MD', null]);
+  await fs.writeFile(path.join(vault, 'Sub/A.md'), 'no links here');
+  assert.equal((await search()).results[0].backlinkCount, 0);
+  await fs.unlink(path.join(vault, 'Plan.MD'));
+  assert.equal((await search()).totalMatches, 0);
+});
+
+test('failed settings reads never turn a font preference into a vault policy reset', async () => {
+  const { LocalWorkbench } = await import('../obsidian-vault/ui/local-transport.js');
+  const writes = [];
+  const save = () => LocalWorkbench.prototype.savePreferences.call({}, { fontSize: '18' });
+  const original = global.fetch;
+  try {
+    for (const [ok, data] of [[false, {}], [true, null], [true, []]]) {
+      global.fetch = async (_, opts) => {
+        if (opts) writes.push(opts);
+        return { ok, json: async () => data };
+      };
+      await save();
+    }
+    assert.equal(writes.length, 0);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('simulated partner workbench and executor share a vault, guard stale saves and retry a lost reply', async (t) => {
+  const { vault, vaultId, request, read, home } = await confirmationFixture(t, 'obsidian-partner-bridge-');
+  const settings = { custom_vaults: [vault], companion_folders: { b1: { folder: 'Partners/One' }, b2: { folder: 'Partners/Two' } } };
+  const main = await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8');
+  const tools = require('../obsidian-vault/ghost.json').mcpApps.ui.tools;
+  let offline = false;
+  function bridge(worker) {
+    let listener, response;
+    require('node:vm').runInNewContext(main, {
+      fetch: async () => ({ ok: true, json: async () => settings }),
+      cindy: {
+        onHostMessage(fn) { listener = fn; },
+        send: async (msg) => { response = msg.result.structuredContent; },
+        targets: { resolve: async ({ session }) => {
+          if (offline) throw Object.assign(new Error('disconnected'), { code: 'REMOTE_UNAVAILABLE' });
+          return { kind: 'bot', id: session === 'main-1' ? 'b1' : 'b2', label: 'Same name' };
+        } },
+        node: { request: async ({ method, params }) => {
+          const result = await worker(method, params);
+          return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+        } },
+      },
+    });
+    return async (tool, args, session) => {
+      assert.ok(tools[tool].visibility.includes(session ? 'model' : 'app'));
+      response = null;
+      await listener({ type: 'tool-call', tool, callId: 'synthetic', args: {
+        vault: vaultId, ...args, ...(session && { session_context: { session_id: session, workdir_is_local: false, workdir: '/viewer/only' } }),
+      } });
+      return response;
+    };
+  }
+  const call = bridge(request);
+  const first = await call('write_note', { path: 'Plan.md', content: '# Hello' }, 'main-1');
+  assert.equal(first.path, 'Partners/One/Plan.md');
+  const second = await call('write_note', { path: 'Plan.md', content: '# Other' }, 'main-2');
+  assert.equal(second.path, 'Partners/Two/Plan.md');
+  const opened = await call('open_workbench', { path: first.path }, 'main-1');
+  assert.equal(opened.companion.id, 'b1');
+  assert.equal(opened.status.executionHost, os.hostname());
+  assert.equal(opened.initialNote.path, first.path);
+  const { source } = await call('open_note_editor', { path: first.path });
+  const save = { path: first.path, content: 'viewer edit', expectedMtimeMs: source.mtimeMs, expectedRevision: source.revision };
+  assert.equal((await call('save_note_source', save)).action, 'edited');
+  await call('write_note', { path: first.path, mode: 'append', content: 'partner edit' }, 'main-1');
+  assert.equal((await call('save_note_source', save)).errorCode, 'WRITE_CONFLICT');
+  assert.match((await call('read_note_source', { path: first.path })).source, /viewer edit[\s\S]+partner edit/);
+  assert.equal(await read(second.path), '# Other\n');
+  const capture = { sessionId: 'main-1', content: '# Reply', idempotencyKey: 'lost-response' };
+  await call('capture_reply', capture);
+  await request.stop();
+  const reconnect = bridge(vaultWorker(t, vault, { home }));
+  const replay = await reconnect('capture_reply', capture);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.path, 'Partners/One/Reply.md');
+  assert.equal((await reconnect('capture_reply', { ...capture, content: '# Changed' })).errorCode, 'IDEMPOTENCY_KEY_REUSED');
+  assert.deepEqual((await fs.readdir(path.join(vault, 'Partners/One'))).sort(), ['Plan.md', 'Reply.md']);
+  offline = true;
+  const next = { sessionId: 'main-2', content: '# Draft', idempotencyKey: 'after-timeout' };
+  assert.equal((await reconnect('capture_reply', next)).writeNotCommitted, true);
+  assert.equal(existsSync(path.join(vault, 'Inbox')), false);
+  offline = false;
+  assert.equal((await reconnect('capture_reply', next)).path, 'Partners/Two/Draft.md');
+});
+
+test('a scan reuses only unchanged files, skips unreadable bodies and preserves byte limits', async (t) => {
+  const { scanVaultIndex, invalidateVaultCache } = require('../obsidian-vault/node/lib/vault-index.cjs');
+  const { MAX_NOTE_INDEX_BYTES } = require('../obsidian-vault/node/lib/constants.cjs');
+  const vault = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-budget-')));
+  t.after(() => { invalidateVaultCache(vault); return fs.rm(vault, { recursive: true, force: true }); });
+  const file = name => path.join(vault, name + '.md');
+  const mtime = new Date(1700000000000);
+  await fs.writeFile(file('bad'), Buffer.from([0xff]));
+  await fs.writeFile(file('large'), Buffer.alloc(MAX_NOTE_INDEX_BYTES + 1));
+  for (let i = 0; i < 12; i++) {
+    await fs.writeFile(file(i), 'value ' + i);
+    await fs.utimes(file(i), mtime, mtime);
+  }
+  const first = await scanVaultIndex(vault);
+  assert.equal(first.notes.filter(note => note.bodyIndexed).length, 12);
+  assert.equal(first.warnings.length, 1);
+  await fs.writeFile(file('bad'), 'fixed');
+  await fs.writeFile(file('1') + '.new', 'other 1');
+  await fs.utimes(file('1') + '.new', mtime, mtime);
+  await fs.rename(file('1') + '.new', file('1'));
+  const next = await scanVaultIndex(vault, true);
+  assert.equal(next.notes.filter(note => note.bodyIndexed).length, 13);
+  assert.equal(next.warnings.length, 0);
+  assert.equal(next.byPath.get('1.md').note.searchBody, 'other 1');
+  assert.equal(next.byPath.get('2.md').note, first.byPath.get('2.md').note);
+  assert.equal(next.byPath.get('large.md').note.bodyIndexed, false);
+});
+
+test('an edit cannot recreate a deleted note or replace a file that appeared before commit', async (t) => {
+  const { atomicWriteUtf8File } = require('../obsidian-vault/node/lib/vault-files.cjs');
+  const { resolveSafeVaultTarget } = require('../obsidian-vault/node/lib/paths.cjs');
+  const { vault, read } = await confirmationFixture(t, 'obsidian-file-races-');
+  const absent = resolveSafeVaultTarget(vault, 'New.md');
+  await fs.writeFile(absent.abs, 'theirs');
+  await assert.rejects(atomicWriteUtf8File(vault, absent, 'mine'), { code: 'NOTE_ALREADY_EXISTS' });
+  assert.equal(await read('New.md'), 'theirs');
+  const target = resolveSafeVaultTarget(vault, 'New.md');
+  const { mtimeMs } = await fs.stat(target.abs);
+  await fs.unlink(target.abs);
+  await assert.rejects(atomicWriteUtf8File(vault, target, 'mine', { expectedMtimeMs: mtimeMs }), { code: 'WRITE_CONFLICT' });
+  assert.equal(existsSync(target.abs), false);
 });

@@ -8,7 +8,7 @@ const { makeError } = require('../lib/errors.cjs');
 const { parseFrontmatter } = require('../lib/frontmatter.cjs');
 const { modifyBodyUnderHeading, scanMarkdownStructure } = require('../lib/markdown.cjs');
 const { resolveSafeVaultTarget } = require('../lib/paths.cjs');
-const { atomicWriteUtf8File, readStrictUtf8File } = require('../lib/vault-files.cjs');
+const { fileRevision, atomicWriteUtf8File, readStrictUtf8File } = require('../lib/vault-files.cjs');
 const { invalidateVaultCache } = require('../lib/vault-index.cjs');
 const { resolveVault, withObsidianCli, vaultRef } = require('../lib/vaults.cjs');
 const { withWriteLock } = require('../lib/write-lock.cjs');
@@ -86,6 +86,7 @@ const handlers = {
       const freshTarget = resolveSafeVaultTarget(vault.path, targetInfo.rel, { requiredExt: '.md' });
       let baseRaw = '';
       let origBom = false;
+      let expectedRevision;
       let origMtimeMs = null;
       let templateWarning = null;
 
@@ -93,6 +94,7 @@ const handlers = {
         const r = await readStrictUtf8File(freshTarget.abs);
         baseRaw = r.text;
         origBom = r.hasBom;
+        expectedRevision = fileRevision(r.stat);
         origMtimeMs = r.stat.mtimeMs;
       } else {
         baseRaw = '# ' + noteTitle + '\n\n';
@@ -139,6 +141,7 @@ const handlers = {
         await atomicWriteUtf8File(vault.path, freshTarget, finalRaw, {
           createOnly: !freshTarget.exists,
           expectedMtimeMs: freshTarget.exists ? origMtimeMs : null,
+          expectedRevision,
           preserveBom: origBom,
         });
         invalidateVaultCache(vault.path);

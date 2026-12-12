@@ -7,12 +7,12 @@ const { extractNoteMetadata } = require('./markdown.cjs');
 const { isPathInsideRoot, safeRealpath } = require('./paths.cjs');
 const { readStrictUtf8File } = require('./vault-files.cjs');
 
-let cachedIndexes = new Map(); // vaultRealPath -> index
-let inflightScans = new Map(); // vaultRealPath -> Promise<index>
+const cachedIndexes = new Map(); // vaultRealPath -> index
+const inflightScans = new Map(); // vaultRealPath -> Promise<index>
 
 function getCachedVaultIndex(vaultRealPath) {
   const cached = cachedIndexes.get(vaultRealPath);
-  return cached && Date.now() - cached.builtAt < 4000 ? cached : null;
+  return cached && !cached.invalidated && Date.now() - cached.builtAt < 4000 ? cached : null;
 }
 
 async function scanVaultIndex(vaultRealPath, force = false) {
@@ -24,6 +24,9 @@ async function scanVaultIndex(vaultRealPath, force = false) {
 
   const scanPromise = (async () => {
     const startedAt = Date.now();
+    // Walk and validate every file again. Reuse only complete, unchanged parses.
+    const previous = cachedIndexes.get(vaultRealPath)?.byPath;
+    const byPath = new Map();
     const notes = [];
     const canvases = [];
     const bases = [];
@@ -33,13 +36,62 @@ async function scanVaultIndex(vaultRealPath, force = false) {
     let totalFilesSeen = 0;
     let truncatedScan = false;
 
-    async function walk(dir) {
-      if (truncatedScan) return;
+    // Bound concurrent file handles and preserve traversal order, including equal mtimes.
+    const pending = [];
+    async function drainReads() {
+      for (const { read, rel, lst, slot } of pending) {
+        const result = await read;
+        if (!result) {
+          totalIndexedBytes -= lst.size;
+          warnings.push('跳过非 UTF-8 或读取失败的笔记: ' + rel);
+        }
+        addNote(rel, lst, slot, result?.text ?? '', Boolean(result));
+      }
+      pending.length = 0;
+    }
+
+    function addNote(rel, lst, slot, raw, bodyIndexed) {
+      const meta = extractNoteMetadata(raw);
+      const basename = path.posix.basename(rel).slice(0, -3);
+      const aliasesRaw = meta.frontmatter.aliases || meta.frontmatter.alias;
+      const aliases = Array.isArray(aliasesRaw)
+        ? aliasesRaw.map(String)
+        : typeof aliasesRaw === 'string' && aliasesRaw.trim()
+          ? [aliasesRaw.trim()]
+          : [];
+      const note = {
+        path: rel,
+        title: basename,
+        folder: path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel),
+        size: lst.size,
+        mtimeMs: lst.mtimeMs,
+        ctimeMs: lst.birthtimeMs || lst.ctimeMs,
+        frontmatter: meta.frontmatter,
+        tags: meta.tags,
+        aliases,
+        headings: meta.headings,
+        wikilinks: meta.wikilinks,
+        embeds: meta.embeds,
+        tasks: meta.tasks,
+        bodyIndexed,
+        excerpt: meta.body.replace(/\s+/g, ' ').trim().slice(0, 240),
+        searchBodyLower: bodyIndexed ? meta.body.toLowerCase() : '',
+        searchBody: bodyIndexed ? meta.body : '',
+      };
+      notes[slot] = note;
+      byPath.set(rel, { note, ctimeMs: lst.ctimeMs, ino: lst.ino, dev: lst.dev });
+    }
+
+    function timedOut() {
       if (Date.now() - startedAt > MAX_SCAN_MS) {
         truncatedScan = true;
         warnings.push('知识库扫描超过 10 秒安全时限，仅返回已扫描部分。');
-        return;
       }
+      return truncatedScan;
+    }
+
+    async function walk(dir) {
+      if (timedOut()) return;
       let entries;
       try {
         entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -48,7 +100,7 @@ async function scanVaultIndex(vaultRealPath, force = false) {
         return;
       }
       for (const entry of entries) {
-        if (truncatedScan) break;
+        if (truncatedScan || timedOut()) break;
         if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
         if (entry.isSymbolicLink()) continue;
 
@@ -75,45 +127,27 @@ async function scanVaultIndex(vaultRealPath, force = false) {
           }
           const ext = path.extname(entry.name).toLowerCase();
           if (ext === '.md') {
-            let raw = '';
-            let bodyIndexed = false;
-            if (lst.size <= MAX_NOTE_INDEX_BYTES && totalIndexedBytes + lst.size <= MAX_TOTAL_INDEX_BYTES) {
-              try {
-                const readRes = await readStrictUtf8File(real, MAX_NOTE_INDEX_BYTES);
-                raw = readRes.text;
-                totalIndexedBytes += lst.size;
-                bodyIndexed = true;
-              } catch {
-                warnings.push('跳过非 UTF-8 或读取失败的笔记: ' + rel);
-              }
+            const eligible = lst.size <= MAX_NOTE_INDEX_BYTES;
+            if (eligible && totalIndexedBytes + lst.size > MAX_TOTAL_INDEX_BYTES) {
+              // A pending failed read can free budget for this file.
+              await drainReads();
             }
-            const meta = extractNoteMetadata(raw);
-            const basename = path.basename(entry.name, '.md');
-            const aliasesRaw = meta.frontmatter.aliases || meta.frontmatter.alias;
-            const aliases = Array.isArray(aliasesRaw)
-              ? aliasesRaw.map(String)
-              : typeof aliasesRaw === 'string' && aliasesRaw.trim()
-                ? [aliasesRaw.trim()]
-                : [];
-            notes.push({
-              path: rel,
-              title: basename,
-              folder: path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel),
-              size: lst.size,
-              mtimeMs: lst.mtimeMs,
-              ctimeMs: lst.birthtimeMs || lst.ctimeMs,
-              frontmatter: meta.frontmatter,
-              tags: meta.tags,
-              aliases,
-              headings: meta.headings,
-              wikilinks: meta.wikilinks,
-              embeds: meta.embeds,
-              tasks: meta.tasks,
-              bodyIndexed,
-              excerpt: meta.body.replace(/\s+/g, ' ').trim().slice(0, 240),
-              searchBodyLower: bodyIndexed ? meta.body.toLowerCase() : '',
-              searchBody: bodyIndexed ? meta.body : '',
-            });
+            if (!eligible || totalIndexedBytes + lst.size > MAX_TOTAL_INDEX_BYTES) {
+              addNote(rel, lst, notes.length, '', false);
+              continue;
+            }
+            totalIndexedBytes += lst.size;
+            const prior = previous?.get(rel);
+            if (prior?.note.bodyIndexed && prior.note.size === lst.size && prior.note.mtimeMs === lst.mtimeMs &&
+                prior.ctimeMs === lst.ctimeMs && prior.ino === lst.ino && prior.dev === lst.dev) {
+              notes.push(prior.note);
+              byPath.set(rel, prior);
+              continue;
+            }
+            const slot = notes.push(null) - 1;
+            const read = readStrictUtf8File(real, MAX_NOTE_INDEX_BYTES, lst).catch(() => null);
+            pending.push({ read, rel, lst, slot });
+            if (pending.length >= 6) await drainReads();
           } else if (ext === '.canvas') {
             canvases.push({ path: rel, name: path.basename(entry.name, '.canvas'), size: lst.size, mtimeMs: lst.mtimeMs });
           } else if (ext === '.base') {
@@ -126,8 +160,10 @@ async function scanVaultIndex(vaultRealPath, force = false) {
     }
 
     await walk(vaultRealPath);
+    await drainReads();
     notes.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+    const keyFor = value => value.normalize('NFC').toLowerCase();
     const byRelLower = new Map();
     const byTitleLowerList = new Map(); // lowerTitleOrAlias -> Note[]
     const addCandidate = (key, note) => {
@@ -137,26 +173,29 @@ async function scanVaultIndex(vaultRealPath, force = false) {
     };
 
     for (const note of notes) {
-      byRelLower.set(note.path.toLowerCase(), note);
-      byRelLower.set(note.path.replace(/\.md$/i, '').toLowerCase(), note);
-      addCandidate(note.title.toLowerCase(), note);
-      for (const al of note.aliases) addCandidate(al.toLowerCase(), note);
+      byRelLower.set(keyFor(note.path), note);
+      byRelLower.set(keyFor(note.path.slice(0, -3)), note);
+      addCandidate(keyFor(note.title), note);
+      for (const al of note.aliases) addCandidate(keyFor(al), note);
     }
 
     function resolveLinkTarget(targetStr, fromFolder = '') {
       if (!targetStr) return { note: null, ambiguous: [] };
-      const clean = targetStr.trim().replace(/\\/g, '/').replace(/^\/+/, '');
-      const lower = clean.toLowerCase();
-      if (clean.includes('/')) {
-        const exact = byRelLower.get(lower) || byRelLower.get(lower + '.md');
+      const reference = targetStr.trim().replace(/\\/g, '/');
+      const clean = reference.replace(/^\/+/, '');
+      const lower = keyFor(clean);
+      if (reference.includes('/')) {
+        const relative = /^\.{1,2}\//.test(reference);
+        const resolved = relative ? path.posix.join(fromFolder, clean) : path.posix.normalize(clean);
+        const exact = byRelLower.get(keyFor(resolved));
         return { note: exact || null, ambiguous: [] };
       }
       if (fromFolder) {
-        const relSameDir = (fromFolder + '/' + clean).toLowerCase();
+        const relSameDir = keyFor(fromFolder + '/' + clean);
         const sibling = byRelLower.get(relSameDir) || byRelLower.get(relSameDir + '.md');
         if (sibling) return { note: sibling, ambiguous: [] };
       }
-      const candidates = byTitleLowerList.get(lower) || [];
+      const candidates = byTitleLowerList.get(lower) || byTitleLowerList.get(lower.replace(/\.md$/, '')) || [];
       if (candidates.length === 1) return { note: candidates[0], ambiguous: [] };
       if (candidates.length > 1) {
         const rootCand = candidates.find((c) => !c.folder);
@@ -193,12 +232,14 @@ async function scanVaultIndex(vaultRealPath, force = false) {
       otherFiles,
       warnings,
       truncatedScan,
+      byPath,
       byRelLower,
       byTitleLowerList,
       backlinksMap,
       resolveLinkTarget,
     };
-    cachedIndexes.set(vaultRealPath, built);
+    // A write or newer forced scan may have superseded us while we awaited I/O.
+    if (inflightScans.get(vaultRealPath) === scanPromise) cachedIndexes.set(vaultRealPath, built);
     return built;
   })();
 
@@ -211,8 +252,14 @@ async function scanVaultIndex(vaultRealPath, force = false) {
 }
 
 function invalidateVaultCache(vaultRealPath) {
-  if (vaultRealPath) cachedIndexes.delete(vaultRealPath);
-  else cachedIndexes.clear();
+  if (vaultRealPath) {
+    inflightScans.delete(vaultRealPath);
+    const index = cachedIndexes.get(vaultRealPath);
+    if (index) index.invalidated = true;
+  } else {
+    inflightScans.clear();
+    cachedIndexes.clear();
+  }
 }
 
 module.exports = { scanVaultIndex, getCachedVaultIndex, invalidateVaultCache };

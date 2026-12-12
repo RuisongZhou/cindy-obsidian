@@ -3327,6 +3327,8 @@ async function saveDoc(d, { force = false } = {}) {
     scheduleSave(d, 400);
     return;
   }
+  // Discard polls sent before this save, even if their replies arrive after it finishes.
+  d.saveGeneration++;
   d.saving = true;
   d.saveError = false;
   const text = d.editor.beginSave();
@@ -3339,6 +3341,7 @@ async function saveDoc(d, { force = false } = {}) {
       path: d.path,
       content: d.crlf ? text.replace(/\n/g, '\r\n') : text,
       expectedMtimeMs: d.mtimeMs,
+      expectedRevision: d.revision,
     }, 30000);
   } catch (error) {
     failure = error;
@@ -3347,6 +3350,7 @@ async function saveDoc(d, { force = false } = {}) {
   d.saving = false;
   if (!failure) {
     d.mtimeMs = result.mtimeMs;
+    d.revision = result.revision;
     d.size = result.bytesWritten ?? d.size;
     if (doc === d) scheduleMeta(d);
   } else if (failure.code === 'WRITE_CONFLICT') {
@@ -3395,10 +3399,10 @@ function applyDiskVersion(d, fresh, sources = null) {
   // Mid-composition: leave the recorded time alone so the next check finds the change again.
   if (outcome === 'busy') return;
   if (outcome === 'conflict') {
-    d.conflict = { source, mtimeMs: fresh.mtimeMs, size: fresh.size, crlf };
+    d.conflict = { source, mtimeMs: fresh.mtimeMs, revision: fresh.revision, size: fresh.size, crlf };
     return;
   }
-  Object.assign(d, { mtimeMs: fresh.mtimeMs, size: fresh.size, crlf });
+  Object.assign(d, { mtimeMs: fresh.mtimeMs, revision: fresh.revision, size: fresh.size, crlf });
   if (doc === d) d.images.recheck($('#doc'));
   if (outcome === 'same') return;
   d.syncedAt = Date.now();
@@ -3421,17 +3425,18 @@ async function mergeWithDisk(d) {
 async function syncTick() {
   const d = doc;
   if (!d || d.tooBig || d.gone || d.syncing || d.saving || d.conflict || document.hidden || d.editor.isComposing()) return;
+  const generation = d.saveGeneration;
   d.syncing = true;
   try {
-    const fresh = await callTool('read_note_source', { vault: d.vaultId, path: d.path, knownMtimeMs: d.mtimeMs, knownSize: d.size }, 15000);
-    if (doc !== d || d.saving || d.conflict || fresh.unchanged) return;
+    const fresh = await callTool('read_note_source', { vault: d.vaultId, path: d.path, knownMtimeMs: d.mtimeMs, knownRevision: d.revision, knownSize: d.size }, 15000);
+    if (doc !== d || generation !== d.saveGeneration || d.saving || d.conflict || fresh.unchanged) return;
     const sources = await fetchSources(d);
-    if (doc !== d || d.saving || d.conflict) return;
+    if (doc !== d || generation !== d.saveGeneration || d.saving || d.conflict) return;
     applyDiskVersion(d, fresh, sources);
     if (!d.conflict) scheduleSave(d, 300);
     renderSaveState();
   } catch (error) {
-    if (doc === d && error.code === 'NOTE_NOT_FOUND') markGone(d);
+    if (doc === d && generation === d.saveGeneration && error.code === 'NOTE_NOT_FOUND') markGone(d);
   } finally {
     d.syncing = false;
   }
@@ -3646,6 +3651,8 @@ function openDoc({ note, source, preview, metadataPending }, { edit }) {
     path: note.path,
     vaultId: vault.id,
     mtimeMs: source?.mtimeMs ?? 0,
+    revision: source?.revision,
+    saveGeneration: 0,
     size: source?.size ?? 0,
     crlf: Boolean(source) && source.crlfLines > source.lfLines,
     tooBig,
@@ -4710,6 +4717,7 @@ async function toggleDailyTask(line) {
       path: targetPath,
       content: fmPrefix + parts.join(''),
       expectedMtimeMs: snapshot.mtimeMs ?? opened.source.mtimeMs,
+      expectedRevision: opened.source.revision,
     }, 30000);
     await loadDaily(true);
   } catch (error) {
@@ -5105,18 +5113,18 @@ $('#ask-sheet').addEventListener('keydown', (event) => {
 $('#btn-keep-mine').onclick = () => {
   const d = doc;
   if (!d?.conflict) return;
-  const { source, mtimeMs, size, crlf } = d.conflict;
+  const { source, mtimeMs, revision, size, crlf } = d.conflict;
   d.editor.keepMine(source);
-  Object.assign(d, { mtimeMs, size, crlf, conflict: null });
+  Object.assign(d, { mtimeMs, revision, size, crlf, conflict: null });
   renderSaveState();
   void saveDoc(d);
 };
 $('#btn-load-disk').onclick = () => {
   const d = doc;
   if (!d?.conflict) return;
-  const { source, mtimeMs, size, crlf } = d.conflict;
+  const { source, mtimeMs, revision, size, crlf } = d.conflict;
   d.editor.takeTheirs(source);
-  Object.assign(d, { mtimeMs, size, crlf, conflict: null, syncedAt: Date.now() });
+  Object.assign(d, { mtimeMs, revision, size, crlf, conflict: null, syncedAt: Date.now() });
   renderSaveState();
   scheduleMeta(d);
 };

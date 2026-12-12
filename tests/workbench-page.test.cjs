@@ -1713,3 +1713,30 @@ test('three-way heading parity across page preview, live editor, and backend sca
   await stalePage.waitFor(/data-daily-stale="refreshed"/, 12000);
   assert.equal(await fs.readFile(staleFile, 'utf8'), '- [ ] inserted\n\n' + staleInitial);
 });
+
+for (const mode of ['local', 'mcp']) {
+  test(mode + ' editor sends its revision and sees a same-time replacement', { skip: !chrome && 'no Chrome found' }, async (t) => {
+    let revision, saved, polled;
+    const page = await openInChrome(t, chrome, async ({ vault }) => {
+      const note = path.join(vault, 'Plan.md');
+      await fs.writeFile(note, 'initial');
+      return async (tool, args, reply) => {
+        if (tool === 'open_note_editor') revision = reply.result?.source?.revision;
+        if (tool === 'save_note_source' && reply.result) {
+          saved = { expected: args.expectedRevision, actual: reply.result.revision, text: await fs.readFile(note, 'utf8') };
+          await fs.writeFile(note + '.swap', 'Z'.repeat(saved.text.length));
+          const time = reply.result.mtimeMs / 1000;
+          await fs.utimes(note + '.swap', time, time);
+          await fs.rename(note + '.swap', note);
+        }
+        if (tool === 'read_note_source' && reply.result?.source?.startsWith('ZZZ')) polled = args.knownRevision;
+      };
+    }, "const timer = setInterval(() => { const el = document.querySelector('#doc .cm-content'); if (el?.textContent === 'initial') { clearInterval(timer); el.focus(); document.execCommand('insertText', false, 'edit'); } }, 50);", '', { mode });
+    await page.waitFor(/ZZZZZZZZZZZ/, 12000);
+    assert.match(revision, /^[0-9a-f]{64}$/);
+    assert.match(saved.text, /edit/);
+    assert.equal(saved.expected, revision);
+    assert.equal(polled, saved.actual);
+    assert.notEqual(polled, revision);
+  });
+}

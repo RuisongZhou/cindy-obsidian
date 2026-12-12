@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.3.0",
-  "releaseNotes": "正文与表格单元格新增行内和块级 LaTeX 数学公式渲染（原生 MathML，支持矩阵与编辑往返）；将 Mermaid 渲染器独立拆包按需加载以瘦身工作台页面；实时编辑器、工作台预览与后端扫描统一采用 @lezer/markdown 解析器，移除内联 markdown-it，修复章节边界与日记待办勾选偏移问题。",
+  "version": "1.3.1",
+  "releaseNotes": "加快大型知识库的重复搜索、翻页和索引刷新。加强并发保存和确认前的文件校验，防止误覆盖。修复断线重试、伙伴默认目录、跨端路径、相对双链和设置读取失败时的写入问题。",
   "entry": "main.js",
   "launch": "on-demand",
   "command": "obsidian",
@@ -818,6 +818,7 @@
             "type": "string",
             "description": "可选：已登记知识库的 ID、名称或路径。"
           },
+          "knownRevision": { "type": "string" },
           "knownMtimeMs": {
             "type": "number",
             "description": "可选：已知的修改时间（毫秒）。文件仍是这个修改时间时返回 unchanged。"
@@ -894,6 +895,7 @@
             "type": "string",
             "description": "笔记全文，包含 Frontmatter。"
           },
+          "expectedRevision": { "type": "string" },
           "expectedMtimeMs": {
             "type": "number",
             "description": "读取笔记时得到的修改时间（毫秒）。"
