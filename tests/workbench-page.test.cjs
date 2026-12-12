@@ -1793,6 +1793,12 @@ test('sidebar discovers vaults automatically, toggles local-only and keeps daily
       // Each group and option needs its own opaque foreground/background pair.
       for (const theme of ['dark', 'light', 'dark']) {
         window.__setHostTheme(theme);
+        const picker = getComputedStyle(select);
+        if (picker.appearance === 'base-select' &&
+            (picker.alignItems !== 'center' || picker.whiteSpace !== 'nowrap' || picker.overflowX !== 'hidden')) {
+          document.body.dataset.popupIssue = 'vault label alignment';
+          return;
+        }
         const rows = document.querySelectorAll('#vault-select :is(option, optgroup), #vault-write-scope option');
         const dark = theme === 'dark';
         if (select.querySelectorAll('optgroup').length < 2) { document.body.dataset.popupIssue = 'groups'; return; }

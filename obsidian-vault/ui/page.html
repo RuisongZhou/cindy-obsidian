@@ -378,6 +378,7 @@ label.field-check {
    for keyboard navigation and the platform picker in older clients. */
 @supports (appearance: base-select) and selector(::picker(select)) {
   #vault-select, #vault-select::picker(select) { appearance: base-select; }
+  #vault-select { align-items: center; white-space: nowrap; min-width: 0; overflow: hidden; }
   #vault-select::picker-icon { display: none; }
   #vault-select::picker(select) {
     background: var(--bg-solid);
