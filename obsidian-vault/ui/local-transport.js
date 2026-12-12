@@ -4,6 +4,7 @@ const receiptKey = 'obsidian-local-workbench-pending-write-v1';
 
 export class LocalWorkbench {
   supportsExternalImages = true;
+  supportsRemoteVaults = true;
   loadMermaid() {
     return import('./mermaid-vendor.js').then((module) => module.default);
   }
@@ -76,15 +77,18 @@ export class LocalWorkbench {
 
   async savePreferences(patch) {
     try {
-      const res = await fetch('/kv');
-      if (!res.ok) return;
-      const latest = await res.json();
-      if (!latest || typeof latest !== 'object' || Array.isArray(latest)) return;
-      if (typeof patch?.fontSize === 'string') latest.font_size = patch.fontSize;
-      if (typeof patch?.fontWeight === 'string') latest.font_weight = patch.fontWeight;
-      if (typeof patch?.lineHeight === 'string') latest.line_height = patch.lineHeight;
-      const saved = await fetch('/kv', { method: 'PUT', body: JSON.stringify(latest) });
-      if (saved.ok) this.#settingsChannel.postMessage({ type: 'settings-changed' });
+      const update = async () => {
+        const res = await fetch('/kv');
+        if (!res.ok) return;
+        const latest = await res.json();
+        if (!latest || typeof latest !== 'object' || Array.isArray(latest)) return;
+        if (typeof patch?.fontSize === 'string') latest.font_size = patch.fontSize;
+        if (typeof patch?.fontWeight === 'string') latest.font_weight = patch.fontWeight;
+        if (typeof patch?.lineHeight === 'string') latest.line_height = patch.lineHeight;
+        const saved = await fetch('/kv', { method: 'PUT', body: JSON.stringify(latest) });
+        if (saved.ok) this.#settingsChannel.postMessage({ type: 'settings-changed' });
+      };
+      await (globalThis.navigator?.locks?.request('obsidian-vault-settings', update) ?? update());
     } catch {
       // Keep the local preference if host kv storage is unavailable.
     }

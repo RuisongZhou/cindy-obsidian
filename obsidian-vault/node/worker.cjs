@@ -22,6 +22,7 @@ const handlers = Object.assign(
   canvasTools,
   confirmTools,
   changeTools,
+  require('./tools/remote.cjs'),
 );
 
 function reply(message) {

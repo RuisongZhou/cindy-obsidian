@@ -129,14 +129,18 @@ $('#preferences').onsubmit = async (event) => {
   updateSaveButton();
   message(ui('正在保存…', 'Saving…'));
   try {
-    const latest = await readSettings();
-    for (const { key, legacy } of fields) {
-      if (nextValues[key] === baseline[key]) continue;
-      latest[key] = nextValues[key];
-      if (legacy) delete latest[legacy];
-    }
-    const response = await fetch('/kv', { method: 'PUT', body: JSON.stringify(latest) });
-    if (!response.ok) throw new Error('Save failed');
+    let latest;
+    const update = async () => {
+      latest = await readSettings();
+      for (const { key, legacy } of fields) {
+        if (nextValues[key] === baseline[key]) continue;
+        latest[key] = nextValues[key];
+        if (legacy) delete latest[legacy];
+      }
+      const response = await fetch('/kv', { method: 'PUT', body: JSON.stringify(latest) });
+      if (!response.ok) throw new Error('Save failed');
+    };
+    await (globalThis.navigator?.locks?.request('obsidian-vault-settings', update) ?? update());
     try {
       const channel = new BroadcastChannel('obsidian-vault');
       channel.postMessage({ type: 'settings-changed' });

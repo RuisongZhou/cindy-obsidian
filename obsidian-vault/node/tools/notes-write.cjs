@@ -60,7 +60,7 @@ const handlers = {
     return getWriteReceipt(vault, params.method, params.idempotencyKey);
   },
 
-  async write_note(params = {}, captureHash) {
+  async write_note(params = {}, captureHash, preserveDraft = false) {
     const { vault } = resolveVault(params);
     const mode = params.mode || 'create';
     if (mode === 'delete') {
@@ -219,7 +219,7 @@ const handlers = {
       }
 
       const exactBody = isBlockEdit || params.headingPath !== undefined;
-      const finalRaw = patchedFm.rawBlock + (patchedFm.rawBlock && !exactBody ? nextBody.replace(/^\r?\n/, '') : nextBody);
+      const finalRaw = preserveDraft && mode === 'create' ? incomingContent : patchedFm.rawBlock + (patchedFm.rawBlock && !exactBody ? nextBody.replace(/^\r?\n/, '') : nextBody);
       return commit(async () => {
         const bytesWritten = await atomicWriteUtf8File(vault.path, freshTarget, finalRaw, {
           createOnly: mode === 'create',

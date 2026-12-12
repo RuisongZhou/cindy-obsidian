@@ -148,6 +148,10 @@ function syncHostContext() {
     $('#daily-input').setAttribute('aria-label', ui('新记录或待办', 'New entry or task'));
     NoteEditorBundle.setMermaidLabels(mermaidLabels());
     renderTypoSummary();
+    if (devices.available) {
+      renderVaultSelect();
+      renderSharing();
+    }
   }
   const context = ctx.cindy;
   if (isReplyCapture(context)) {
@@ -283,7 +287,12 @@ function updateControls() {
   $('#btn-edit-reply').classList.toggle('hidden', !replyCapture || replySave.state !== 'saved');
   $('#btn-view-saved').classList.toggle('hidden', replyCapture);
   $('#btn-open-saved').disabled = !ready || !savedNote;
-  $('#vault-select').disabled = !initialized || switching || !statusPayload?.vaults?.some((item) => item.exists);
+  const remote = Boolean(vault?.peer);
+  $('#vault-select').disabled = !initialized || switching || createPending || dailyToggling ||
+    !(devices.available || localVaults.length || remote);
+  for (const id of ['vault-write-settings', 'companion-settings', 'add-by-path', 'btn-open-obs', 'btn-ask', 'btn-pick-vault']) {
+    $('#' + id).classList.toggle('hidden', remote);
+  }
   $('#btn-refresh').disabled = !initialized || switching;
   $('#btn-pick-vault').disabled = !initialized || switching;
   $('#btn-empty-pick').disabled = !initialized || switching;
@@ -314,6 +323,8 @@ function updateControls() {
   const canAddPath = initialized && connectionReady && !statusPending && !writePending && !policyPending && !pathPending;
   $('#btn-check-path').disabled = !canAddPath;
   $('#btn-path-confirm').disabled = !canAddPath;
+  $('#btn-path-temp').disabled = !canAddPath;
+  $('#btn-path-temp').classList.toggle('hidden', !app.supportsRemoteVaults);
   $('#btn-load-daily').disabled = !ready;
   $('#btn-open-daily').classList.toggle('hidden', !dailyExists || !dailyPath);
   $('#btn-open-daily').disabled = !ready || !dailyPath;
@@ -321,7 +332,7 @@ function updateControls() {
   $('#btn-next-search').disabled = !ready;
   $('#btn-insert-draft').classList.toggle('hidden', !canDraft);
   $('#btn-insert-draft').disabled = !ready || !currentNote || draftPending;
-  $('#btn-open-obs').disabled = !ready || !currentNote;
+  $('#btn-open-obs').disabled = remote || !ready || !currentNote;
   $('#btn-fill-context').classList.toggle('hidden', !canFill);
   $('#btn-fill-context').disabled = !ready;
   $('#btn-view-saved').disabled = !ready;
@@ -347,7 +358,27 @@ function toolError(message, code) {
   return error;
 }
 
+let pausedPeer = '';
+function renderConnection() {
+  const btn = $('#btn-connection');
+  btn.classList.toggle('hidden', !vault?.peer || !doc);
+  btn.textContent = pausedPeer && pausedPeer === vault?.peer
+    ? ui('恢复连接', 'Reconnect') : ui('暂停连接', 'Pause link');
+}
+$('#btn-connection').onclick = () => {
+  if (!vault?.peer || !doc) return;
+  pausedPeer = pausedPeer ? '' : vault.peer;
+  renderConnection();
+  setStatus(pausedPeer ? ui('本窗口暂停远程请求，未保存的编辑请保留在此处。', 'Requests paused. Keep unsaved edits in this window.') : '');
+  if (!pausedPeer) void syncTick();
+};
 async function callTool(name, args = {}, timeout = 60000) {
+  if (pausedPeer && remoteVault(args.vault) && args.vault.split(':')[1] === pausedPeer) {
+    const error = toolError(ui('连接已暂停，恢复后再保存。', 'Resume the connection before saving.'), 'SYNC_OFFLINE');
+    error.writeNotCommitted = true;
+    throw error;
+  }
+  if (remoteVault(args.vault)) timeout = Math.max(timeout, 120000);
   const result = await app.callServerTool(
     { name, arguments: args },
     { timeout, maxTotalTimeout: timeout, signal: controller.signal }
@@ -506,8 +537,8 @@ async function checkWriteReceipt() {
       if (typeof result.path === 'string') write.target = result.path;
       recoveryState = result.state === 'missing' ? 'missing' : 'unconfirmed';
     }
-  } catch {
-    if (!controller.signal.aborted) recoveryState = 'waiting';
+  } catch (error) {
+    if (!controller.signal.aborted) recoveryState = error.code === 'SHARE_DENIED' ? 'unconfirmed' : 'waiting';
   } finally {
     writePending = false;
     if (!controller.signal.aborted) updateControls();
@@ -555,7 +586,8 @@ async function sendWrite(write) {
 }
 
 function startWrite(method, target, args, input, extra = {}) {
-  return sendWrite({ key: crypto.randomUUID(), method, vault: vault.id, vaultName: vault.name, target, args, input, ...extra });
+  return sendWrite({ key: crypto.randomUUID(), method, vault: vault.id,
+    vaultName: vault.peer ? executionHost + ' / ' + vault.name : vault.name, target, args, input, ...extra });
 }
 
 function showSavedNote(saved, message) {
@@ -1092,6 +1124,7 @@ async function submitNewNote() {
   const path = (folder ? folder + '/' : '') + noteStem(creating.name) + '.md';
   const vaultId = vault.id;
   createPending = true;
+  updateControls();
   renderTree();
   setStatus(ui('正在创建…', 'Creating…'));
   let created = null;
@@ -1102,6 +1135,7 @@ async function submitNewNote() {
     else reportError(error, '没能创建笔记，请检查名称和知识库的写入规则。', 'Could not create the note. Check the name and the vault’s write rules.');
   } finally {
     createPending = false;
+    updateControls();
   }
   if (controller.signal.aborted || vault?.id !== vaultId) return;
   if (!created) {
@@ -1144,9 +1178,14 @@ function pathWritable(path) {
 
 function renderSaveState() {
   const d = doc;
+  renderConnection();
   const chip = $('#save-state');
   chip.classList.toggle('hidden', !d);
   $('#edit-conflict').classList.toggle('hidden', !d?.conflict);
+  $('#conflict-compare').classList.toggle('hidden', !d?.conflict);
+  $('#conflict-source').textContent = d?.conflict?.source ?? '';
+  $('#btn-copy-conflict').classList.toggle('hidden', !remoteVault(d?.vaultId));
+  for (const id of ['btn-copy-conflict', 'btn-load-disk', 'btn-keep-mine']) $('#' + id).disabled = !!d?.copying;
   if (!d) return;
   let text;
   let tone = '';
@@ -1228,6 +1267,7 @@ function finishChanges(d) {
 // What the change log knows about a note that was just opened: changes made while it was closed come back
 // as marks, so nothing a partner did in the meantime goes unnoticed.
 async function loadChangeInfo(d) {
+  if (remoteVault(d.vaultId)) return;
   try {
     const found = await callTool('read_note_changes', { vault: d.vaultId, path: d.path }, 15000);
     if (doc !== d) return;
@@ -1262,6 +1302,7 @@ async function loadChangeInfo(d) {
 // Who made the edits that arrived since the note was opened, as far as the log knows. The file changes a
 // moment before the log entry is written, so an empty answer is asked once more before giving up.
 async function fetchSources(d, retry = true) {
+  if (remoteVault(d.vaultId)) return { list: [], latestId: null };
   try {
     const found = await callTool('read_note_changes', { vault: d.vaultId, path: d.path, withBaseline: false }, 10000);
     const newer = found.entries.filter((entry) => Number(entry.id) > Number(d.knownChangeId || 0) && entry.ts >= d.openedAt - 2000);
@@ -1309,6 +1350,7 @@ function markUnseenNotes() {
 }
 
 async function refreshUnseen(vaultId) {
+  if (remoteVault(vaultId)) return;
   try {
     const { notes } = await callTool('list_unseen_changes', { vault: vaultId }, 15000);
     if (vault?.id !== vaultId) return;
@@ -1351,6 +1393,7 @@ async function saveDoc(d, { force = false } = {}) {
   // Discard polls sent before this save, even if their replies arrive after it finishes.
   d.saveGeneration++;
   d.saving = true;
+  d.retryAfterRead = false;
   d.saveError = false;
   const text = d.editor.beginSave();
   if (doc === d) renderSaveState();
@@ -1370,6 +1413,7 @@ async function saveDoc(d, { force = false } = {}) {
   d.editor.finishSave(text, !failure);
   d.saving = false;
   if (!failure) {
+    if (searchPage && d.vaultId === vault?.id) searchPage.stale = true;
     d.mtimeMs = result.mtimeMs;
     d.revision = result.revision;
     d.size = result.bytesWritten ?? d.size;
@@ -1379,6 +1423,7 @@ async function saveDoc(d, { force = false } = {}) {
     await mergeWithDisk(d);
   } else {
     d.saveError = true;
+    d.retryAfterRead = remoteVault(d.vaultId) && ['SYNC_OFFLINE', 'SYNC_BUSY', 'SYNC_RESULT_UNKNOWN'].includes(failure.code);
     if (doc === d) reportError(failure, '没能保存，你的修改还在编辑器里。', 'Could not save. Your changes are still in the editor.');
   }
   if (doc !== d) return;
@@ -1409,6 +1454,7 @@ function markGone(d) {
 
 // The file's text arrived, from a save that clashed or from the periodic check.
 function applyDiskVersion(d, fresh, sources = null) {
+  if (searchPage && d.vaultId === vault?.id) searchPage.stale = true;
   const source = normalizeNewlines(fresh.source);
   const crlf = fresh.crlfLines > fresh.lfLines;
   // Who made the change goes in first: the pill is drawn as soon as the editor takes the change in.
@@ -1424,6 +1470,8 @@ function applyDiskVersion(d, fresh, sources = null) {
     return;
   }
   Object.assign(d, { mtimeMs: fresh.mtimeMs, revision: fresh.revision, size: fresh.size, crlf });
+  d.saveError = false;
+  d.retryAfterRead = false;
   if (doc === d) d.images.recheck($('#doc'));
   if (outcome === 'same') return;
   d.syncedAt = Date.now();
@@ -1450,7 +1498,11 @@ async function syncTick() {
   d.syncing = true;
   try {
     const fresh = await callTool('read_note_source', { vault: d.vaultId, path: d.path, knownMtimeMs: d.mtimeMs, knownRevision: d.revision, knownSize: d.size }, 15000);
-    if (doc !== d || generation !== d.saveGeneration || d.saving || d.conflict || fresh.unchanged) return;
+    if (doc !== d || generation !== d.saveGeneration || d.saving || d.conflict) return;
+    if (fresh.unchanged) {
+      if (d.saveError && d.retryAfterRead && d.editor.isDirty()) scheduleSave(d, 250);
+      return;
+    }
     const sources = await fetchSources(d);
     if (doc !== d || generation !== d.saveGeneration || d.saving || d.conflict) return;
     applyDiskVersion(d, fresh, sources);
@@ -1600,6 +1652,16 @@ async function openLink(url, location = doc) {
 }
 
 async function openAttachment(d, path) {
+  if (remoteVault(d.vaultId)) {
+    setStatus(ui('正在读取远程文档，完成后请选取保存位置…', 'Transferring document. Choose a destination when ready…'));
+    try {
+      const result = await callTool('open_note_attachment', { vault: d.vaultId, path }, 15 * 60 * 1000);
+      if (vault?.id === d.vaultId) setStatus(result.cancelled ? '' : ui('文档已另存。', 'Document saved.'));
+    } catch (error) {
+      if (vault?.id === d.vaultId) reportError(error, '无法另存，请检查连接及两端插件版本。', 'Check the connection and both plugin versions before retrying.');
+    }
+    return;
+  }
   try {
     await callTool('open_note_attachment', { vault: d.vaultId, path }, 15000);
     if (vault?.id === d.vaultId) setStatus(ui('已向知识库所在电脑发送打开请求：' + path, 'Sent an open request to the vault computer for ' + path));
@@ -1705,7 +1767,7 @@ function openDoc({ note, source, preview, metadataPending }, { edit }) {
   $('#note-preview').classList.remove('hidden');
   $('#browse-main').classList.add('hidden');
   $('#prev-title').textContent = note.title || note.path;
-  $('#prev-path').textContent = [vault?.name, ...note.path.split('/').slice(0, -1)].filter(Boolean).join(' › ');
+  $('#prev-path').textContent = [vault?.peer && executionHost, vault?.name, ...note.path.split('/').slice(0, -1)].filter(Boolean).join(' › ');
   const notice = $('#doc-notice');
   notice.textContent = ui('这篇笔记超过 1 MB，这里只显示开头的一部分，不能编辑。完整内容请在 Obsidian 中查看。', 'This note is over 1 MB, so only the start is shown and it cannot be edited here. Open it in Obsidian for the rest.');
   notice.classList.toggle('hidden', !tooBig);
@@ -1769,6 +1831,8 @@ function closeDoc() {
   d.images.dispose();
   $('#doc').replaceChildren();
   $('#edit-conflict').classList.add('hidden');
+  $('#conflict-compare').classList.add('hidden');
+  $('#conflict-source').textContent = '';
   $('#doc-notice').classList.add('hidden');
   $('#ask-pill').classList.add('hidden');
   renderChangePill(null);
@@ -1777,6 +1841,7 @@ function closeDoc() {
 function leaveReader() {
   previewRequest++;
   const hadNote = Boolean(currentNote);
+  pausedPeer = '';
   closeDoc();
   closeAsk();
   currentNote = null;
@@ -1836,7 +1901,7 @@ function scheduleAskPill() {
 // The pill floats next to the selection; it hides when nothing is selected in the note.
 function updateAskPill() {
   const pill = $('#ask-pill');
-  const picked = !doc || !vault || activeTab !== 'browse' || !doc.editor.hasFocus() ? null : bodySelection();
+  const picked = !doc || !vault || vault.peer || activeTab !== 'browse' || !doc.editor.hasFocus() ? null : bodySelection();
   if (!picked || picked.rect.bottom < 0 || picked.rect.top > window.innerHeight) {
     askPillText = '';
     pill.classList.add('hidden');
@@ -2108,25 +2173,48 @@ function el(tag, className = '', text) {
   return node;
 }
 
+// Cache preview bytes only in this view. Always validate revision with the owner first.
+const previews = new Map();
+function rememberImage(key, value) {
+  previews.delete(key);
+  if (value.src.length > 2 * 1024 * 1024) return;
+  previews.set(key, value);
+  let bytes = 0;
+  let count = 0;
+  for (const [k, v] of [...previews].reverse()) {
+    bytes += v.src.length;
+    if (bytes > 8 * 1024 * 1024 || ++count > 40) previews.delete(k);
+  }
+}
+
 async function readLocalImage(vault, path, ref, active, refresh, knownRevision) {
   const reference = ref.wiki ? ref.src : decodeURIComponent(ref.src.split(/[?#]/, 1)[0]);
   let offset = 0;
   let revision;
   let mime;
   const chunks = [];
+  const key = remoteVault(vault) ? JSON.stringify([vault, path, reference, ref.wiki]) : '';
+  const cached = key && !knownRevision && !refresh && previews.get(key);
+  const expected = knownRevision || cached?.revision;
   do {
     if (!active()) return null;
     const part = await callTool('read_note_image', {
       vault, path, reference, wiki: ref.wiki, offset, revision, refresh,
-      ...(!offset && knownRevision ? { knownRevision } : {}),
+      ...(!offset && expected ? { knownRevision: expected } : {}),
     }, 20000);
-    if (part.unchanged) return null;
+    if (part.unchanged) return cached || null;
+    if ((offset && (revision !== part.revision || mime !== part.mime)) ||
+        (part.offset !== undefined && part.offset !== offset) ||
+        (part.nextOffset !== null && (!Number.isSafeInteger(part.nextOffset) ||
+          part.nextOffset <= offset || part.nextOffset >= 24 * 1024 * 1024))) throw toolError('Image changed', 'IMAGE_CHANGED');
     mime = part.mime;
     revision = part.revision;
     chunks.push(part.data);
     offset = part.nextOffset;
   } while (offset !== null);
-  return { src: 'data:' + mime + ';base64,' + chunks.join(''), revision };
+  const image = { src: 'data:' + mime + ';base64,' + chunks.join(''), revision };
+  if (key && active()) rememberImage(key, image);
+  return image;
 }
 
 function imageFailure(error) {
@@ -2569,10 +2657,177 @@ async function openNote(target, { edit = false } = {}) {
   if (seq === previewRequest) reportError(failure, '无法读取这篇笔记，请刷新后重试。', 'Could not read this note. Refresh and try again.');
 }
 
+const dailyDrafts = new Map();
+let localVaults = [];
+let devices = { peers: [], vaults: [] };
+const catalogs = new Map();
+let discoveryRequest = 0;
+let sharePending = false;
+const remoteVault = id => typeof id === 'string' && id.startsWith('cindy-remote:');
+const deviceName = peer => devices.peers.find(item => item.id === peer)?.name || peer.slice(0, 8);
+
+function renderVaultSelect() {
+  const select = $('#vault-select');
+  select.replaceChildren();
+  if (!vault) {
+    select.add(new Option(ui('请选择知识库', 'Select a vault'), '', true, true));
+    select.options[0].disabled = true;
+  }
+  const group = label => {
+    const section = el('optgroup');
+    section.label = label;
+    select.append(section);
+    return section;
+  };
+  const local = devices.available && localVaults.length ? group(ui('本机', 'This computer')) : select;
+  if (vault?.peer && !localVaults.length) {
+    select.add(new Option(ui('返回本机', 'Return to this computer'), 'device-local'));
+  }
+  for (const item of localVaults) {
+    const duplicate = localVaults.some(other => other.id !== item.id && other.name === item.name);
+    const option = new Option(duplicate ? item.name + ' — ' + item.path : item.name, item.id);
+    option.title = item.path;
+    local.append(option);
+  }
+  if (devices.available) {
+    if (!devices.peers.length) {
+      const online = group(ui('远程设备', 'Remote devices'));
+      const empty = new Option(devices.online ? ui('没有其他在线电脑', 'No other computers online') :
+        ui('未连接设备服务', 'Device service offline'), '');
+      empty.disabled = true;
+      online.append(empty);
+    }
+    for (const peer of devices.peers) {
+      const items = catalogs.get(peer.id);
+      const title = devices.peers.some(p => p.id !== peer.id && p.name === peer.name)
+        ? peer.name + ' · ' + peer.id.slice(0, 8) : peer.name;
+      const section = group(title);
+      if (!items?.length) {
+        const hint = new Option(items === undefined ? ui('正在查找知识库…', 'Finding vaults…') :
+          items === null ? ui('暂时无法连接', 'Currently unavailable') : ui('没有可用的知识库', 'No available vaults'), '');
+        hint.disabled = true;
+        section.append(hint);
+        continue;
+      }
+      for (const item of items) {
+        // Same-name vaults have no path on this computer. Keep their labels
+        // distinguishable even when the owner changes the catalog order.
+        const others = items.filter(v => v.name === item.name && v.id !== item.id);
+        let suffix = '';
+        if (others.length) {
+          let length = 6;
+          while (length < item.id.length && others.some(v => v.id.endsWith(item.id.slice(-length)))) length++;
+          suffix = ' · ' + item.id.slice(-length);
+        }
+        const label = title + ' / ' + item.name + suffix + (item.access === 'read' ? ui(' · 只读', ' · Read only') : '');
+        section.append(new Option(label, item.id));
+      }
+    }
+  }
+  if (vault?.peer && !Array.from(select.options).some(option => option.value === vault.id)) {
+    select.add(new Option(executionHost + ' / ' + vault.name + ui(' · 未连接', ' · Disconnected'), vault.id));
+  }
+  select.value = vault?.id ?? '';
+  select.title = vault?.peer ? executionHost + ' / ' + vault.name : vault?.path ?? '';
+}
+
+function renderSharing() {
+  const list = $('#share-list');
+  const root = $('#remote-sharing');
+  const local = vault;
+  root.classList.toggle('hidden', !devices.available || !local || !!local.peer);
+  list.replaceChildren();
+  if (root.classList.contains('hidden')) return;
+  const row = devices.vaults?.find(item => item.id === local.id && item.path === local.path);
+  if (!row) {
+    list.append(el('p', 'help', ui('临时打开的知识库仅在本机可用。', 'Temporary vaults stay on this computer.')));
+    return;
+  }
+  const label = el('label', 'field-check');
+  const toggle = el('input');
+  toggle.type = 'checkbox';
+  toggle.checked = row.localOnly;
+  toggle.disabled = sharePending;
+  label.append(toggle, el('span', '', local.name + ui(' · 仅本机可用', ' · This computer only')));
+  list.append(label);
+  if (row.blocked && !row.localOnly) {
+    list.append(el('p', 'help', ui('此目录与仅限本机的知识库重叠，已暂停跨设备访问。',
+      'This folder overlaps a local-only vault. Remote access is paused.')));
+  }
+  toggle.onchange = async () => {
+    if (sharePending || local !== vault) return;
+    sharePending = true;
+    toggle.disabled = true;
+    ++discoveryRequest;
+    try {
+      devices = await callTool('remote_local_only', { vault: local.id, path: local.path, localOnly: toggle.checked });
+      setStatus(ui('已更新知识库的共享范围。', 'Vault visibility updated.'));
+    } catch {
+      setStatus(ui('未能确认共享范围，请刷新重试。', 'Could not confirm visibility. Refresh and try again.'));
+    } finally {
+      sharePending = false;
+      renderSharing();
+      void discoverDevices();
+    }
+  };
+}
+
+// Sidebar startup and local navigation never wait for another computer.
+const loadingCatalogs = new Map();
+async function loadCatalog(peer) {
+  if (loadingCatalogs.has(peer)) return;
+  const request = Symbol();
+  loadingCatalogs.set(peer, request);
+  let items = null;
+  try {
+    const result = await callTool('remote_catalog', { peer });
+    items = result.vaults;
+  } catch {
+    // Offline and older peers are retried by the next discovery pass.
+  } finally {
+    if (loadingCatalogs.get(peer) === request) {
+      loadingCatalogs.delete(peer);
+      if (!controller.signal.aborted && devices.peers.some(item => item.id === peer) &&
+          JSON.stringify(catalogs.get(peer)) !== JSON.stringify(items)) {
+        catalogs.set(peer, items);
+        renderVaultSelect();
+      }
+    }
+  }
+}
+
+async function discoverDevices() {
+  if (!app.supportsRemoteVaults || sharePending || controller.signal.aborted) return;
+  const seq = ++discoveryRequest;
+  let next;
+  try {
+    next = await callTool('remote_devices', {}, 10000);
+  } catch {
+    next = { available: devices.available, online: false, peers: [], vaults: devices.vaults };
+  }
+  if (seq !== discoveryRequest || controller.signal.aborted) return;
+  if (JSON.stringify(next) !== JSON.stringify(devices)) {
+    devices = next;
+    for (const id of new Set([...catalogs.keys(), ...loadingCatalogs.keys()])) {
+      if (!devices.peers.some(peer => peer.id === id)) {
+        catalogs.delete(id);
+        loadingCatalogs.delete(id);
+      }
+    }
+    renderVaultSelect();
+    renderSharing();
+    updateControls();
+  }
+  // Also refresh unchanged peers: their registrations and privacy options may change.
+  for (const peer of devices.peers) void loadCatalog(peer.id);
+}
+
 function applyStatus(data) {
   const previousVault = vault;
+  clearTimeout(searchTimer);
+  searchRequest++;
   statusPayload = data;
-  executionHost = data.executionHost || '';
+  executionHost = data.activeVault?.peer ? deviceName(data.activeVault.peer) : data.executionHost || '';
   vault = data.activeVault ?? null;
   writePolicy = data.writePolicy ?? { readOnly: false, writeFolders: null };
   renderWritePolicy();
@@ -2583,6 +2838,17 @@ function applyStatus(data) {
     previewRequest++;
     dailyRequest++;
     treeOpen.clear();
+    previews.clear();
+    unseenNotes.clear();
+    dailyRendered = null;
+    dailyPath = '';
+    dailyExists = false;
+    const dailyInput = $('#daily-input');
+    if (previousVault) {
+      if (dailyInput.value) dailyDrafts.set(previousVault.id, dailyInput.value);
+      else dailyDrafts.delete(previousVault.id);
+    }
+    dailyInput.value = dailyDrafts.get(vault?.id) || '';
     creating = null;
     activeFolder = '';
     leaveReader();
@@ -2600,21 +2866,10 @@ function applyStatus(data) {
     savedNote = null;
     $('#save-receipt').classList.add('hidden');
   }
-  const select = $('#vault-select');
-  select.replaceChildren();
-  if (!vault) {
-    select.add(new Option(ui('请选择知识库', 'Select a vault'), '', true, true));
-    select.options[0].disabled = true;
-  }
-  const available = (data.vaults ?? []).filter((item) => item.exists);
-  for (const item of available) {
-    const duplicate = available.some((other) => other.id !== item.id && other.name === item.name);
-    const option = new Option(duplicate ? item.name + ' — ' + item.path : item.name, item.id);
-    option.title = item.path;
-    select.add(option);
-  }
-  select.value = vault?.id ?? '';
-  select.title = vault?.path ?? '';
+  if (!vault?.peer) localVaults = (data.vaults ?? []).filter(item => item.exists);
+  renderVaultSelect();
+  renderSharing();
+  if (vault && !vault.peer && devices.available && !devices.vaults?.some(item => item.id === vault.id)) void discoverDevices();
   recentNotes = data.summary?.recentNotes ?? [];
   recentExpanded = false;
   renderVaultStats(data.summary);
@@ -2707,6 +2962,7 @@ async function toggleDailyTask(line) {
   const vaultId = vault.id;
   const targetPath = dailyPath;
   dailyToggling = true;
+  updateControls();
   try {
     const opened = await callTool('open_note_editor', { vault: vaultId, path: targetPath, deferMetadata: true });
     if (!opened?.source || vault?.id !== vaultId) return;
@@ -2750,6 +3006,7 @@ async function toggleDailyTask(line) {
     await loadDaily(true);
   } finally {
     dailyToggling = false;
+    updateControls();
   }
 }
 
@@ -2869,9 +3126,15 @@ async function search(query, cursor) {
 $('#vault-select').onchange = async () => {
   const picked = $('#vault-select').value;
   if (!picked || picked === vault?.id) return;
-  if (await refreshStatus(picked) && activeTab === 'daily') await loadDaily();
+  if (doc && !await settleDoc(doc)) {
+    $('#vault-select').value = vault.id;
+    setStatus(ui('请先处理尚未保存的修改。', 'Resolve unsaved edits before switching vaults.'));
+    return;
+  }
+  if (await refreshStatus(picked === 'device-local' ? undefined : picked) && activeTab === 'daily') await loadDaily();
 };
 $('#btn-refresh').onclick = async () => {
+  void discoverDevices();
   if (!await refreshStatus(vault?.id, true)) return;
   if (activeTab === 'daily') await loadDaily();
   else if (activeTab === 'browse' && $('#search-input').value.trim()) await search($('#search-input').value.trim());
@@ -2937,7 +3200,9 @@ $('#btn-path-cancel').onclick = () => {
   pathDraft = null;
   renderPathConfirm();
 };
-$('#btn-path-confirm').onclick = async () => {
+$('#btn-path-confirm').onclick = () => addConfirmedPath(false);
+$('#btn-path-temp').onclick = () => addConfirmedPath(true);
+async function addConfirmedPath(temporary) {
   const draft = pathDraft;
   if (!draft || $('#btn-path-confirm').disabled) return;
   pathDraft = null;
@@ -2946,7 +3211,7 @@ $('#btn-path-confirm').onclick = async () => {
   updateControls();
   let added;
   try {
-    added = await callTool('add_vault_path', { path: draft.path, confirmed: true });
+    added = await callTool('add_vault_path', { path: draft.path, confirmed: true, ...(temporary ? { temporary } : {}) });
   } catch (error) {
     reportError(error, '知识库未添加。', 'The vault was not added.');
   } finally {
@@ -2957,7 +3222,7 @@ $('#btn-path-confirm').onclick = async () => {
   $('#vault-path-input').value = '';
   $('#add-by-path').open = false;
   await useAddedVault(added);
-};
+}
 for (const button of document.querySelectorAll('.tab-btn')) {
   button.onclick = () => {
     setStatus();
@@ -3036,6 +3301,7 @@ let searchTimer = 0;
 // Results appear as you type; Enter searches at once and Escape clears.
 $('#search-input').addEventListener('input', () => {
   clearTimeout(searchTimer);
+  searchRequest++;
   const query = $('#search-input').value.trim();
   $('#btn-clear-search').classList.toggle('hidden', !query);
   $('#search-form').classList.toggle('has-query', Boolean(query));
@@ -3131,6 +3397,34 @@ $('#ask-sheet').addEventListener('keydown', (event) => {
     closeAsk();
   }
 });
+$('#btn-copy-conflict').onclick = async () => {
+  const d = doc;
+  if (!d?.conflict || !remoteVault(d.vaultId) || d.copying) return;
+  const mine = d.editor.getText();
+  if (d.copy?.mine !== mine) d.copy = { mine, key: crypto.randomUUID() };
+  d.copying = true;
+  renderSaveState();
+  try {
+    const copy = await callTool('save_conflict_copy', { vault: d.vaultId, path: d.path,
+      content: d.crlf ? mine.replace(/\n/g, '\r\n') : mine, idempotencyKey: d.copy.key });
+    if (doc !== d) return;
+    const disk = await callTool('read_note_source', { vault: d.vaultId, path: d.path });
+    if (doc !== d) return;
+    if (mine === d.editor.getText()) {
+      d.editor.takeTheirs(normalizeNewlines(disk.source));
+      Object.assign(d, { conflict: null, saveError: false, revision: disk.revision, size: disk.size,
+        mtimeMs: disk.mtimeMs, crlf: disk.crlfLines > disk.lfLines });
+      if (searchPage) searchPage.stale = true;
+      scheduleMeta(d);
+    }
+    setStatus(ui('副本已保存：', 'Copy saved at ') + copy.path);
+  } catch (error) {
+    if (doc === d) reportError(error, '请保留编辑并检查副本。', 'Keep your edits and check the copy.');
+  } finally {
+    d.copying = false;
+    if (doc === d) renderSaveState();
+  }
+};
 $('#btn-keep-mine').onclick = () => {
   const d = doc;
   if (!d?.conflict) return;
@@ -3165,6 +3459,13 @@ $('#btn-back').onclick = async () => {
   }
   leaveReader();
   setStatus();
+  const query = $('#search-input').value.trim();
+  if (searchPage?.stale && query) {
+    // Edits can change ranking, matches and cursors. Replace the previous pages together.
+    $('#note-list').replaceChildren();
+    $('#btn-next-search').classList.add('hidden');
+    await search(query);
+  }
 };
 $('#btn-next-search').onclick = () => {
   if (searchPage?.cursor) void search(searchPage.query, searchPage.cursor);
@@ -3411,6 +3712,12 @@ updateControls();
 
 try {
   await app.connect();
+  if (app.supportsRemoteVaults) {
+    void discoverDevices();
+    const timer = setInterval(() => { if (!document.hidden) void discoverDevices(); }, 20000);
+    controller.signal.addEventListener('abort', () => clearInterval(timer));
+    window.addEventListener('focus', discoverDevices, { signal: controller.signal });
+  }
   restorePendingWrite();
   connectionReady = true;
   syncHostContext();

@@ -184,6 +184,13 @@ svg.i {
 
 /* Controls */
 button, input, textarea, select { font: inherit; color: inherit; }
+/* Native popups can use a white surface even when the host has a dark theme.
+   Keep the text and opaque surface together, including dynamic device groups. */
+select option, select optgroup {
+  color: var(--fg-fallback);
+  background-color: var(--bg-solid);
+}
+select option:disabled { color: GrayText; }
 button {
   padding: 6px 12px;
   cursor: pointer;
@@ -366,6 +373,35 @@ label.field-check {
 .vault-pick:hover { background: var(--hover); border-color: var(--line-strong); }
 .vault-pick:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint); }
 .vault-pick select:focus { box-shadow: none; }
+
+/* Use Chromium's themeable picker where available, keeping the real select
+   for keyboard navigation and the platform picker in older clients. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  #vault-select, #vault-select::picker(select) { appearance: base-select; }
+  #vault-select::picker-icon { display: none; }
+  #vault-select::picker(select) {
+    background: var(--bg-solid);
+    color: var(--fg-fallback);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-float);
+    padding: 4px;
+    max-width: calc(100vw - 24px);
+  }
+  #vault-select optgroup { font-size: var(--fs-sm); }
+  #vault-select option {
+    padding: 5px 8px;
+    border-radius: var(--r-xs);
+    font: 500 var(--fs-row)/1.45 var(--font-ui);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #vault-select option:checked { background-color: color-mix(in srgb, var(--brand) 20%, var(--bg-solid)); }
+  #vault-select option:enabled:is(:hover, :focus-visible) {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+}
 
 /* Collapsible settings drawer */
 .settings {
@@ -1737,6 +1773,11 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
       </div>
     </div>
   </details>
+  <details id="remote-sharing" class="hidden">
+    <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Device sharing">跨设备共享</span></summary>
+    <p class="help" data-en="Registered vaults are available to trusted computers on your Cindy account. Local write rules still apply.">同一 Cindy 账号下的受信任电脑可直接访问已登记的知识库，写入仍受本机规则限制。</p>
+    <div id="share-list"></div>
+  </details>
   <details id="vault-write-settings">
     <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Vault write rules">知识库写入规则</span></summary>
     <form id="vault-policy-form" class="card">
@@ -1781,6 +1822,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
     <div id="path-confirm" class="card confirm-box hidden" data-tone="warn">
       <div class="card-head"><h3 class="card-title" data-en="Add this vault?">添加这个知识库？</h3></div>
       <p id="path-confirm-text" role="status"></p>
+      <button type="button" id="btn-path-temp" class="hidden" data-en="Open temporarily · keep my default">临时打开 · 不更改默认库</button>
       <div class="action-bar">
         <button id="btn-path-confirm" class="btn-primary" type="button" data-en="Add this vault">确认添加</button>
         <button id="btn-path-cancel" type="button" data-en="Cancel">取消</button>
@@ -1858,6 +1900,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
     <div class="reader-bar">
       <button id="btn-back" class="btn-ghost" type="button" data-title-zh="返回目录" data-title-en="Back to notes"><svg class="i"><use href="#i-back"/></svg><span data-en="Back">返回</span></button>
       <span class="spacer"></span>
+      <button id="btn-connection" class="btn-ghost hidden" type="button"></button>
       <button id="save-state" class="save-state hidden" type="button" disabled role="status" aria-live="polite"></button>
       <button id="btn-ask" class="btn-ghost" type="button" data-title-zh="选中一段文字后，就这部分内容向伙伴提问；没选则针对整篇笔记" data-title-en="Ask a partner about the selected text, or about the whole note if nothing is selected"><svg class="i"><use href="#i-chat"/></svg><span data-en="Ask">问伙伴</span></button>
       <button id="btn-insert-draft" class="btn-ghost icon-only" type="button" data-title-zh="在输入框插入这篇笔记的引用" data-title-en="Insert a reference to this note in the draft"><svg class="i"><use href="#i-link"/></svg><span class="sr-only" data-en="Cite">引用</span></button>
@@ -1873,10 +1916,15 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
         <div class="card-head"><h3 class="card-title" data-en="This note was changed elsewhere">这篇笔记在别处被改动了</h3></div>
         <p data-en="This note was changed elsewhere on the same lines you edited, so your changes have not been saved.">这篇笔记在你改的同一处也被其他程序改动了，你的修改还没有保存。</p>
         <div class="action-bar">
+          <button id="btn-copy-conflict" class="hidden" type="button" data-en="Save mine as a copy">将我的编辑另存为副本</button>
           <button id="btn-keep-mine" type="button" data-en="Keep mine and save">保留我的并保存</button>
           <button id="btn-load-disk" type="button" data-en="Use the version on disk">用磁盘上的版本</button>
         </div>
       </div>
+      <details id="conflict-compare" class="card hidden">
+        <summary data-en="Compare with the vault version">对照知识库中的版本</summary>
+        <pre id="conflict-source" style="white-space: pre-wrap;overflow-wrap:anywhere;max-height:15em;overflow:auto"></pre>
+      </details>
       <div id="doc" class="atomic-cm-editor"></div>
       <details id="note-links" class="note-links hidden">
         <summary class="fold"><svg class="i chev"><use href="#i-chevron-right"/></svg><span data-en="Linked notes">关联笔记</span></summary>

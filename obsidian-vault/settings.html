@@ -134,6 +134,10 @@
     transition: border-color 120ms var(--ease), box-shadow 120ms var(--ease), background 120ms var(--ease), transform 80ms var(--ease);
   }
   input, select { width: 100%; }
+  select option, select optgroup {
+    color: var(--fg-fallback);
+    background-color: var(--bg-solid);
+  }
   input::placeholder { color: var(--fg-faint); }
   input:hover:not(:disabled):not(:focus),
   select:hover:not(:disabled):not(:focus) { border-color: var(--line-strong); }

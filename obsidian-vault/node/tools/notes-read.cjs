@@ -4,7 +4,7 @@ const fsp = require('node:fs/promises');
 const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = require('node:fs').constants;
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { resolveAttachmentLink, resolveMarkdownFileLink } = require('../lib/attachments.cjs');
+const { relativeAttachmentTarget, resolveAttachmentLink, resolveMarkdownFileLink } = require('../lib/attachments.cjs');
 const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
 const { makeError } = require('../lib/errors.cjs');
 const { parseFrontmatter } = require('../lib/frontmatter.cjs');
@@ -204,7 +204,62 @@ function rankNotes(idx, vault, { key, query, folderPrefix, tagFilter, propKey, p
   return { key, scored, fingerprint };
 }
 
+// 42 KiB stays under the encrypted transport limit after Base64 encoding.
+// A multiple of three keeps all but the last chunk free of Base64 padding.
+const TRANSFER_BYTES = 42 * 1024;
+async function readChunk(vault, target, params, attachment) {
+  const chunkSize = params._smallChunks ? TRANSFER_BYTES : IMAGE_CHUNK_BYTES;
+  const limit = attachment ? 64 * 1024 * 1024 : MAX_IMAGE_BYTES;
+  const offset = params.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset % chunkSize !== 0) {
+    throw makeError('INVALID_OFFSET', '无效的文件分块位置。');
+  }
+  const canonical = safeRealpath(target.abs);
+  if (!canonical || !isPathInsideRoot(vault.path, canonical)) {
+    throw makeError('INVALID_IMAGE_PATH', '图片路径已变更，请重试。');
+  }
+  const file = await fsp.open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const before = await file.stat();
+    const revision = crypto.createHash('sha256')
+      .update([target.rel, before.dev, before.ino, before.size, before.mtimeMs, before.ctimeMs].join('\0'))
+      .digest('hex');
+    if (!before.isFile() || !before.size || before.size > limit) {
+      throw makeError(attachment ? 'INVALID_ATTACHMENT_FILE' : 'INVALID_IMAGE_FILE', attachment ? '文档为空或超过 64 MiB。' : '图片为空或超过 24 MiB。');
+    }
+    if (offset >= before.size || (offset && params.revision !== revision) || safeRealpath(target.abs) !== canonical) {
+      throw makeError(attachment ? 'ATTACHMENT_CHANGED' : 'IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
+    }
+    if (!offset && params.knownRevision === revision) return { unchanged: true };
+    const bytes = Buffer.alloc(Math.min(chunkSize, before.size - offset));
+    let read = 0;
+    while (read < bytes.length) {
+      const { bytesRead } = await file.read(bytes, read, bytes.length - read, offset + read);
+      if (!bytesRead) break;
+      read += bytesRead;
+    }
+    const after = await file.stat();
+    if (read !== bytes.length || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs || before.size !== after.size) {
+      throw makeError(attachment ? 'ATTACHMENT_CHANGED' : 'IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
+    }
+    return {
+      mime: IMAGE_MIME.get(path.posix.extname(target.rel).toLowerCase()),
+      size: before.size, offset,
+      data: bytes.toString('base64'),
+      revision,
+      nextOffset: offset + read < before.size ? offset + read : null,
+    };
+  } finally {
+    await file.close();
+  }
+}
+
 const handlers = {
+  async read_attachment_chunk(params) {
+    const { vault } = resolveVault(params);
+    const target = relativeAttachmentTarget(vault.path, params.path);
+    return readChunk(vault, target, params, true);
+  },
   async search_notes(params = {}) {
     const { vault } = resolveVault(params);
     const idx = await scanVaultIndex(vault.path, Boolean(params.refresh));
@@ -320,47 +375,11 @@ const handlers = {
     const { vault } = resolveVault(params);
     const note = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md', mustExist: true });
     const offset = params.offset ?? 0;
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset % IMAGE_CHUNK_BYTES !== 0) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset % (params._smallChunks ? TRANSFER_BYTES : IMAGE_CHUNK_BYTES) !== 0) {
       throw makeError('INVALID_IMAGE_OFFSET', '无效的图片读取位置。');
     }
     const target = await resolveImage(vault, note, params.reference, params.wiki === true, !offset && params.refresh === true);
-    const canonical = safeRealpath(target.abs);
-    if (!canonical || !isPathInsideRoot(vault.path, canonical)) {
-      throw makeError('INVALID_IMAGE_PATH', '图片路径已变更，请重试。');
-    }
-    const file = await fsp.open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    try {
-      const before = await file.stat();
-      const revision = crypto.createHash('sha256')
-        .update([target.rel, before.dev, before.ino, before.size, before.mtimeMs, before.ctimeMs].join('\0'))
-        .digest('hex');
-      if (!before.isFile() || !before.size || before.size > MAX_IMAGE_BYTES) {
-        throw makeError('INVALID_IMAGE_FILE', '图片为空或超过 24 MiB。');
-      }
-      if (offset >= before.size || (offset && params.revision !== revision) || safeRealpath(target.abs) !== canonical) {
-        throw makeError('IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
-      }
-      if (!offset && params.knownRevision === revision) return { unchanged: true };
-      const bytes = Buffer.alloc(Math.min(IMAGE_CHUNK_BYTES, before.size - offset));
-      let read = 0;
-      while (read < bytes.length) {
-        const { bytesRead } = await file.read(bytes, read, bytes.length - read, offset + read);
-        if (!bytesRead) break;
-        read += bytesRead;
-      }
-      const after = await file.stat();
-      if (read !== bytes.length || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs || before.size !== after.size) {
-        throw makeError('IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
-      }
-      return {
-        mime: IMAGE_MIME.get(path.posix.extname(target.rel).toLowerCase()),
-        data: bytes.toString('base64'),
-        revision,
-        nextOffset: offset + read < before.size ? offset + read : null,
-      };
-    } finally {
-      await file.close();
-    }
+    return readChunk(vault, target, params, false);
   },
 
   // Which vault files [[wiki links]] point to, for the workbench editor.

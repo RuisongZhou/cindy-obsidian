@@ -31,7 +31,12 @@ async function getSettings(force = false, mustRead = false) {
   return cachedSettings || {};
 }
 
-async function patchSettings(patchObj) {
+function patchSettings(patchObj) {
+  const update = () => updateSettings(patchObj);
+  return globalThis.navigator?.locks?.request('obsidian-vault-settings', update) ?? update();
+}
+
+async function updateSettings(patchObj) {
   const resGet = await fetch('/kv');
   if (!resGet.ok) {
     throw new Error('读取插件设置存储失败 (HTTP ' + resGet.status + ')');
@@ -261,6 +266,13 @@ function localTimestamp(date = new Date()) {
 
 const clip = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' : text);
 
+// Temporary vaults belong only to native views and are never auto-shared.
+const temporaryVaults = new Map();
+function includeTemporary(settings, paths) {
+  const existing = settings.custom_vaults ?? settings.customVaults;
+  return { ...settings, custom_vaults: [...(Array.isArray(existing) ? existing : []), ...paths] };
+}
+
 async function callWorker(method, params, callId, timeoutMs = 45000) {
   const action = params?.action;
   const mutates = method === 'write_note' || method === 'save_note_source' || method === 'delete_note' || method === 'resolve_confirmation' ||
@@ -272,7 +284,12 @@ async function callWorker(method, params, callId, timeoutMs = 45000) {
   const run = async () => {
     const strict = mutates || method === 'inspect_write_target' || method === 'inspect_vault_write_policy' ||
       method === 'request_confirmation';
-    const settings = await getSettings(strict, strict);
+    let settings = await getSettings(strict, strict);
+    const temporary = !callId && temporaryVaults.get(params?.vault);
+    if (temporary) {
+      settings = includeTemporary(settings, [temporary]);
+      params = { ...params, _sharedPath: temporary };
+    }
     return cindy.node.request({
       method,
       params: { ...(params || {}), settings },
@@ -846,6 +863,16 @@ async function handleHostMessage(msg, send) {
         await replyError(callId, '文件夹位置与确认时不同，请重新检查路径。', 'CONFIRMATION_REQUIRED');
         return;
       }
+      if (msg.localWorkbench === true && args.temporary === true) {
+        const settings = includeTemporary(await getSettings(true, true), [folder.path]);
+        const status = await cindy.node.request({ method: 'vault_status',
+          params: { vault: folder.path, _workbench: true, settings }, timeoutMs: 45000 });
+        const ref = status?.result?.activeVault;
+        if (!status?.ok || ref?.path !== folder.path) throw new Error('无法临时打开此知识库。');
+        temporaryVaults.set(ref.id, ref.path);
+        await replySuccess(callId, '已临时打开，默认库不变。', status.result);
+        return;
+      }
       await registerVault(callId, folder, replySuccess);
       return;
     }
@@ -1030,12 +1057,330 @@ async function handleHostMessage(msg, send) {
       Boolean(err?.writeNotCommitted));
   }
 }
-cindy.onHostMessage((message) => handleHostMessage(message));
+// Only native sidebars may manage vault visibility or browse another device.
+const remotePrefix = 'cindy-remote:';
+const peerPattern = /^[a-z0-9_-]{1,128}$/i;
+const tokenPattern = /^[a-f0-9-]{36}$/i;
+const protocol = 'obsidian-vault/1';
+const transfers = new Map();
+const maxTransfer = 4 * 1024 * 1024;
+// A slice of serialized JSON costs at most 3 UTF-8 bytes per UTF-16 unit
+// (plus escaping the two possible split surrogate ends). Leave envelope room.
+const chunkSize = 19000;
+
+function cacheTransfer(key, entry) {
+  transfers.set(key, entry);
+  // Release abandoned note fragments even if this instance never receives another frame.
+  const expiry = entry.until;
+  setTimeout(() => {
+    if (transfers.get(key)?.until === expiry) transfers.delete(key);
+  }, 60000);
+}
+
+async function onlineDevices() {
+  if (typeof cindy.deviceSync !== 'function') return { available: false, peers: [] };
+  const state = await cindy.deviceSync({ op: 'status' }).catch(() => null);
+  const online = Boolean(state?.ok && state.online);
+  const peers = online && Array.isArray(state.peers) ? state.peers.flatMap(item => {
+    const id = item?.deviceId;
+    return typeof id === 'string' && peerPattern.test(id)
+      ? [{ id, name: String(item.deviceName || id).slice(0, 120) }] : [];
+  }) : [];
+  return { available: true, online, peers };
+}
+
+async function sharingState(settings) {
+  const response = await cindy.node.request({ method: 'local_sharing', params: { settings }, timeoutMs: 8000 });
+  if (!response?.ok || !Array.isArray(response.result)) throw new Error('无法读取共享设置。');
+  return response.result;
+}
+
+async function manageSharing(tool, args) {
+  if (tool === 'remote_local_only') {
+    const { vault: id, path, localOnly } = args;
+    if (!id || !path || typeof localOnly !== 'boolean') throw new Error();
+    const registered = await sharingState(await getSettings(true, true));
+    if (!registered.some(item => item.id === id && item.path === path)) throw new Error();
+    await patchSettings(latest => {
+      const rules = latest.vault_sharing === undefined ? [] : latest.vault_sharing;
+      if (!Array.isArray(rules)) throw new Error();
+      // A moved registration can leave a different vault at the old path.
+      // Keep its opt-out even when the moved vault is made available again.
+      const others = rules.filter(rule => rule.path !== path)
+        .map(rule => rule.id === id ? { ...rule, id: '' } : rule);
+      return { vault_sharing: [...others, { id, path, localOnly, revision: crypto.randomUUID() }] };
+    });
+    transfers.clear();
+  }
+  const state = await onlineDevices();
+  if (!state.available) return state;
+  return { ...state, vaults: await sharingState(await getSettings(true, true)) };
+}
+
+const denied = { error: 'SHARE_DENIED', rejected: true };
+async function serveRemote(peer, frame) {
+  if (typeof peer !== 'string' || !peerPattern.test(peer) || frame?.protocol !== protocol) return denied;
+  // peer is supplied by the host, never by the message body. Recheck even on
+  // continuations so a signed-out or removed device cannot drain a transfer.
+  if (!(await onlineDevices()).peers.some(item => item.id === peer)) return denied;
+  const settings = await getSettings(true, true);
+  const { token, key, index } = frame;
+  if (frame.op === 'catalog' || frame.op === 'pull' || !frame.last) {
+    const response = await cindy.node.request({ method: 'shared_catalog',
+      params: { settings, peer }, timeoutMs: 8000 });
+    if (!response?.ok) return denied;
+    const catalog = response.result;
+    if (frame.op === 'catalog') {
+      return JSON.stringify(catalog).length <= chunkSize ? { catalog } : { error: 'SYNC_TOO_LARGE' };
+    }
+    if (!catalog.some(entry => entry.token === token)) return denied;
+  }
+  if (typeof token !== 'string' || !tokenPattern.test(token) || typeof key !== 'string' || !tokenPattern.test(key) ||
+      !Number.isSafeInteger(index) || index < 0) return denied;
+  const now = Date.now();
+  for (const [k, item] of transfers) if (item.until < now) transfers.delete(k);
+  const cacheKey = token + '/' + key;
+  const cached = transfers.get(cacheKey);
+  const until = now + 60000;
+  let output;
+  if (frame.op === 'pull') {
+    if (!cached?.output || cached.index !== index) return denied;
+    output = cached.output;
+  } else {
+    if (frame.op !== 'send' || typeof frame.part !== 'string' || !frame.part.length ||
+        frame.part.length > chunkSize || cached?.output || (cached?.index ?? 0) !== index) return denied;
+    const input = (cached?.input || '') + frame.part;
+    if (input.length > maxTransfer || (!cached && transfers.size >= 6)) return { error: 'SYNC_BUSY', rejected: true };
+    if (!frame.last) {
+      if (frame.part.length !== chunkSize) return denied;
+      cacheTransfer(cacheKey, { token, input, index: index + 1, until });
+      return { received: index };
+    }
+    transfers.delete(cacheKey);
+    const { method, args } = JSON.parse(input);
+    const response = await cindy.node.request({ method: 'shared_request',
+      params: { settings, peer, token, method, args, smallChunks: frame.binary === true }, timeoutMs: 28000 });
+    if (!response?.ok) {
+      // Worker diagnostics may include absolute paths. Only return the machine code.
+      const error = response?.data?.errorCode;
+      return { error: error || 'SYNC_RESULT_UNKNOWN', rejected: Boolean(error && error !== 'WRITE_OUTCOME_UNKNOWN') };
+    }
+    if (frame.binary === true && ['read_note_image', 'read_attachment_chunk'].includes(method)) {
+      return { binary: response.result };
+    }
+    output = JSON.stringify(response.result);
+    if (output.length > maxTransfer) return { error: 'SYNC_TOO_LARGE' };
+  }
+  const offset = frame.op === 'pull' ? index : 0;
+  const part = output.slice(offset * chunkSize, (offset + 1) * chunkSize);
+  const last = (offset + 1) * chunkSize >= output.length;
+  if (!last) cacheTransfer(cacheKey, { token, output, until, index: offset + 1 });
+  else transfers.delete(cacheKey);
+  return { part, last, index: offset };
+}
+
+async function answerRemote(message) {
+  if (typeof cindy.deviceSync !== 'function') return;
+  const data = await serializeWrite(() => serveRemote(message.peer, message.data))
+    .catch(() => ({ error: 'SYNC_RESULT_UNKNOWN' }));
+  // A dropped reply is never a reason to execute a write again.
+  try { await cindy.deviceSync({ op: 'reply', requestId: message.requestId, data }); } catch {}
+}
+
+function remoteError(code, rejected = false) {
+  const messages = {
+    ATTACHMENT_CHANGED: '文档已变化，已取消本次传输。请重新下载。',
+    INVALID_ATTACHMENT_FILE: '文档为空或超过 64 MiB。',
+    LIBRARY_UNAVAILABLE: '当前无法另存文档，请检查插件作品库权限和客户端版本。',
+    SYNC_OFFLINE: '设备离线，请在两端登录同一账号后刷新。',
+    SYNC_BUSY: '远程设备正忙，请稍后重试。',
+    SYNC_TOO_LARGE: '远程数据过大，请在知识库所在电脑上操作。',
+    SHARE_DENIED: '共享已关闭或已改变，请重新选择设备和知识库。',
+    VAULT_READ_ONLY: '知识库所在电脑仅允许读取。',
+    WRITE_OUTSIDE_ALLOWED_FOLDERS: '目标不在允许写入的目录中。',
+    WRITE_CONFLICT: '远程笔记已更新，请先核对改动。',
+    NOTE_ALREADY_EXISTS: '远程笔记已存在。',
+    NOTE_NOT_FOUND: '远程笔记不存在或已移动。',
+  };
+  const message = Object.hasOwn(messages, code) ? messages[code] :
+    '未取得远程结果。请检查两端的插件来源、版本与连接，写入前先核对原笔记。';
+  return Object.assign(new Error(message), { code, writeNotCommitted: rejected });
+}
+
+async function exchange(peer, frame) {
+  if (typeof cindy.deviceSync !== 'function') throw remoteError('SYNC_OFFLINE', true);
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try { res = await cindy.deviceSync({ op: 'request', peer, data: { protocol, ...frame } }); }
+    catch (error) { res = { code: error?.code }; }
+    if (res?.ok && res.data) {
+      if (res.data.error) throw remoteError(res.data.error, res.data.rejected === true);
+      return res.data;
+    }
+    const code = res?.code || res?.errorCode || res?.error?.code || 'SYNC_RESULT_UNKNOWN';
+    if (code !== 'SYNC_CONNECTING' || attempt >= 2) throw remoteError(code);
+    await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
+  }
+}
+
+async function remoteCall(tool, args) {
+  if (tool === 'remote_catalog') {
+    const { peer } = args;
+    const device = (await onlineDevices()).peers.find(item => item.id === peer);
+    if (!device) throw remoteError('SYNC_OFFLINE', true);
+    const { catalog } = await exchange(peer, { op: 'catalog' });
+    if (!Array.isArray(catalog)) throw remoteError('SHARE_DENIED');
+    return { vaults: catalog.filter(item => typeof item?.name === 'string' && tokenPattern.test(item.token))
+      .map(item => ({ id: remotePrefix + peer + ':' + item.token, name: item.name, access: item.access })) };
+  }
+  const { vault, ...params } = args;
+  const [, peer, token, ...extra] = vault.split(':');
+  if (!peer || !peerPattern.test(peer) || !tokenPattern.test(token) || extra.length) throw remoteError('SHARE_DENIED', true);
+  const input = JSON.stringify({ method: tool, args: params });
+  if (input.length > maxTransfer) throw remoteError('SYNC_TOO_LARGE', true);
+  const binary = tool === 'read_note_image' || tool === 'read_attachment_chunk';
+  const key = crypto.randomUUID();
+  let reply;
+  const deadline = Date.now() + 55000;
+  for (let start = 0, index = 0; start < input.length; start += chunkSize, index++) {
+    if (Date.now() >= deadline) throw remoteError('SYNC_BUSY', true);
+    const last = start + chunkSize >= input.length;
+    reply = await exchange(peer, { op: 'send', key, token, index, last, binary, part: input.slice(start, start + chunkSize) });
+    if (!last && reply.received !== index) throw remoteError('SHARE_DENIED', true);
+  }
+  // Older owners still return the original paged JSON representation.
+  if (binary && reply.binary) return reply.binary;
+  let output = '';
+  for (let index = 0; ; index++) {
+    if (index) reply = await exchange(peer, { op: 'pull', key, token, index });
+    if (reply.index !== index || typeof reply.part !== 'string' || !reply.part.length ||
+        reply.part.length > chunkSize || output.length + reply.part.length > maxTransfer) throw remoteError('SYNC_RESULT_UNKNOWN');
+    output += reply.part;
+    if (reply.last) break;
+  }
+  const result = JSON.parse(output);
+  // A peer never chooses the vault identifier used by this workbench.
+  for (const ref of [result.vault, result.source?.vault, result.activeVault]) if (ref) ref.id = vault;
+  if (tool === 'vault_status') {
+    if (!result.activeVault?.name || !result.writePolicy) throw remoteError('SHARE_DENIED');
+    result.activeVault.peer = peer;
+    result.vaults = [result.activeVault];
+  }
+  return result;
+}
+
+// A cached result is usable only after the owner has checked the current grant,
+// registration and search result fingerprint. Never serve a page while offline.
+const searchPages = new Map();
+async function remoteSearch(args) {
+  const key = JSON.stringify([args.vault, args.query, args.cursor, args.limit, args.folder, args.tag,
+    args.propertyKey, args.propertyValue]);
+  const cached = searchPages.get(key);
+  searchPages.delete(key);
+  const live = cached && !args.refresh && Date.now() < cached.until;
+  const result = await remoteCall('search_notes', { ...args, knownPage: live ? cached.page.version : undefined });
+  if (result.unchanged && (!live || cached.page.version !== result.version)) throw remoteError('STALE_CURSOR');
+  const page = result.unchanged ? cached.page : result;
+  if (page.version && key.length < 4096 && JSON.stringify(page).length <= 128 * 1024) {
+    searchPages.set(key, { page, until: Date.now() + 60000 });
+    if (searchPages.size > 12) searchPages.delete(searchPages.keys().next().value);
+  }
+  return page;
+}
+
+async function libraryFile(request) {
+  if (typeof cindy.library !== 'function') throw remoteError('LIBRARY_UNAVAILABLE');
+  const result = await cindy.library(request);
+  if (!result?.ok) throw remoteError('LIBRARY_UNAVAILABLE');
+  return result;
+}
+
+// Only the receiving native view can request a Save As dialog. A peer cannot
+// choose a destination, run a viewer, or overwrite a local vault file.
+let downloading = false;
+async function downloadRemote({ vault, path }) {
+  if (downloading) throw remoteError('SYNC_BUSY');
+  if (typeof path !== 'string' || !/\.(pdf|docx|xlsx|pptx)$/i.test(path)) throw remoteError('SHARE_DENIED');
+  const name = path.split('/').pop().replace(/[\\:*?"<>|\u0000-\u001f]/g, '_');
+  const temp = 'transfers/' + crypto.randomUUID() + '.' + name.split('.').pop();
+  let streamId;
+  let revision;
+  let size;
+  let seq = 1;
+  let offset = 0;
+  downloading = true;
+  try {
+    await libraryFile({ op: 'open' });
+    do {
+      const part = await dispatchRemote('read_attachment_chunk', { vault, path, offset, revision });
+      if (part.offset !== offset || !Number.isSafeInteger(part.size) || part.size <= 0 || part.size > 64 * 1024 * 1024 ||
+          !part.revision || (offset && (part.revision !== revision || part.size !== size))) throw remoteError('ATTACHMENT_CHANGED');
+      const bytes = Math.min(42 * 1024, part.size - offset);
+      const next = offset + bytes < part.size ? offset + bytes : null;
+      if (part.nextOffset !== next || typeof part.data !== 'string' || part.data.length !== Math.ceil(bytes / 3) * 4) {
+        throw remoteError('ATTACHMENT_CHANGED');
+      }
+      if (!offset) {
+        revision = part.revision;
+        size = part.size;
+        ({ streamId } = await libraryFile({ op: 'writeBegin', path: temp, totalBytes: size }));
+        if (!streamId) throw remoteError('LIBRARY_UNAVAILABLE');
+      }
+      await libraryFile({ op: 'writeChunk', streamId, seq: seq++, content: part.data, encoding: 'base64' });
+      offset = next;
+    } while (offset !== null);
+    const saved = await libraryFile({ op: 'writeCommit', streamId });
+    streamId = null;
+    if (saved.bytes !== size) throw remoteError('ATTACHMENT_CHANGED');
+    const result = await libraryFile({ op: 'saveAs', path: temp, name });
+    return { cancelled: !!result.cancelled, bytes: result.bytes };
+  } finally {
+    if (streamId) await libraryFile({ op: 'writeAbort', streamId }).catch(() => {});
+    await libraryFile({ op: 'delete', path: temp }).catch(() => {});
+    downloading = false;
+  }
+}
+
+// Queue outgoing transfers separately from incoming work to allow simultaneous use in both directions.
+let outgoing = Promise.resolve();
+// Reserve one of the two host slots for interactive work during discovery.
+let discoveryQueue = Promise.resolve();
+function dispatchRemote(tool, args) {
+  if (tool === 'remote_devices') return manageSharing(tool, args);
+  if (tool === 'remote_local_only') return serializeWrite(() => manageSharing(tool, args));
+  if (tool === 'remote_catalog') {
+    const result = discoveryQueue.then(() => remoteCall(tool, args));
+    discoveryQueue = result.catch(() => {});
+    return result;
+  }
+  if (tool === 'open_note_attachment') return downloadRemote(args);
+  const queuedAt = Date.now();
+  const result = outgoing.then(async () => {
+    // Do not start a stale queued write after its page has already timed out.
+    if (Date.now() - queuedAt > 30000) throw remoteError('SYNC_BUSY', true);
+    // Only restart safe reads. Unknown write outcomes are reconciled by revision or receipt.
+    const repeatable = ['read_note_image', 'read_attachment_chunk', 'read_note_source', 'list_files', 'search_notes',
+      'open_note_editor', 'vault_status', 'resolve_links', 'read_note', 'write_receipt'].includes(tool);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await (tool === 'search_notes' ? remoteSearch(args) : remoteCall(tool, args));
+      } catch (error) {
+        if (!repeatable || attempt >= 2 || !['SYNC_BUSY', 'SYNC_OFFLINE', 'SYNC_RESULT_UNKNOWN'].includes(error.code)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)));
+      }
+    }
+  });
+  outgoing = result.catch(() => {});
+  return result;
+}
+
+cindy.onHostMessage(message => message?.type === 'device-sync-request' ? answerRemote(message) : handleHostMessage(message));
 
 // The local workbench shares this installed plugin's origin and partition. Expose
 // only the operations the global workbench uses. Agent-only operations and
 // options that require task authorization are never accepted on this channel.
 const localWorkbenchTools = new Set([
+  'remote_devices', 'remote_local_only', 'remote_catalog', 'save_conflict_copy',
   'vault_status', 'list_files', 'search_notes', 'read_note', 'open_note_editor',
   'read_note_source', 'read_note_image', 'resolve_links', 'open_note_attachment', 'save_note_source', 'write_note', 'write_receipt',
   'daily_note', 'open_in_obsidian', 'pick_vault_dir', 'add_vault_path', 'set_vault_write_policy',
@@ -1066,6 +1411,13 @@ try {
     }
     // A native page does not have a host tool call ID. Do not mint or forward one.
     const send = (payload) => respond(payload.result);
+    if (tool === 'save_conflict_copy' && !String(args.vault).startsWith(remotePrefix)) return reject();
+    if (tool.startsWith('remote_') || (typeof args.vault === 'string' && args.vault.startsWith(remotePrefix))) {
+      void dispatchRemote(tool, args).then(result => respond({ structuredContent: result }),
+        error => sendToolError(undefined, error.code ? error.message : '无法访问远程知识库，请检查连接和权限。',
+          error.code || 'REMOTE_ERROR', error.writeNotCommitted === true, send));
+      return;
+    }
     void handleHostMessage({ type: 'tool-call', tool, args, localWorkbench: true }, send);
   };
 } catch {

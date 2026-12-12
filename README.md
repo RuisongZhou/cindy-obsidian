@@ -1,11 +1,12 @@
 # Cindy × Obsidian
 
-在 [Cindy](https://github.com/makecindy/cindy) 中读写本机 Obsidian 笔记的插件，不打开 Obsidian 也能用。
+在 [Cindy](https://github.com/makecindy/cindy) 中读写本机和同账号其他电脑上的 Obsidian 笔记，不打开 Obsidian 也能用。
 
 [插件介绍](obsidian-vault/README.zh-CN.md) · [English](obsidian-vault/README.md) · [下载](https://github.com/RuisongZhou/cindy-obsidian/releases) · [反馈](https://github.com/RuisongZhou/cindy-obsidian/issues)
 
 ## 功能
 
+- 从 1.4.0 起，侧栏可直接选择其他电脑上的知识库。两端需要在线并启用同来源的新版插件。已登记的库默认对同账号受信任设备开放，可单独设为「仅本机可用」。详见[跨设备访问说明](obsidian-vault/README.zh-CN.md#在侧栏打开另一台电脑的知识库)。
 - 输入 `@` 引用笔记，让 Cindy 结合笔记内容回答。
 - 一键保存 AI 回复，伙伴对话存入各自的专属文件夹。
 - 在侧栏按文件夹层级浏览笔记。点开就是实时预览的编辑器（像 Obsidian），改动自动保存，伙伴或其他程序改了笔记几秒内自动同步到面板里，新增的内容会标出底色，被删掉的内容留成一行划线原文，并标明是谁改的；你不在时被改过的笔记，目录里会有小圆点，打开后仍能看到改了什么。选中一段文字就能向伙伴提问。

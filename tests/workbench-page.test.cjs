@@ -41,6 +41,10 @@ export class LocalWorkbench {
     this.ontoolresult?.({ structuredContent: { status: status.structuredContent, initialNote: { path: 'Plan.md' } } });
   }
   constructor() {
+    window.__setHostTheme = (theme) => {
+      this.#context = { ...this.#context, theme };
+      this.onhostcontextchanged?.();
+    };
     window.__setHostLocale = (locale) => {
       this.#context = { ...this.#context, locale };
       this.onhostcontextchanged?.();
@@ -1740,3 +1744,142 @@ for (const mode of ['local', 'mcp']) {
     assert.notEqual(polled, revision);
   });
 }
+
+test('sidebar discovers vaults automatically, toggles local-only and keeps daily drafts separate', { skip: !chrome && 'no Chrome found' }, async t => {
+  const id = 'cindy-remote:win:00000000-0000-4000-8000-000001abcdef';
+  const otherId = 'cindy-remote:win:00000000-0000-4000-8000-000002abcdef';
+  const peers = [{ id: 'win', name: 'Windows' }];
+  let visibility;
+  const page = await openInChrome(t, chrome, async ({ rpc }) => {
+    const {activeVault} = await rpc('vault_status', { _workbench: true });
+    return async (tool, args, reply) => {
+      if (tool === 'remote_local_only') visibility = args;
+      if (tool === 'remote_devices' || tool === 'remote_local_only') {
+        delete reply.error;
+        reply.result = { available: true, online: true, peers, vaults: [{...activeVault, localOnly: !!visibility?.localOnly}] };
+      }
+      if (tool === 'remote_catalog') {
+        delete reply.error;
+        reply.result = { vaults: [id, otherId].map(id => ({ id, name: 'Remote notes', access: 'read' })) };
+      }
+      if (tool === 'vault_status' && args.vault === id) {
+        delete reply.error;
+        const status = await rpc('vault_status', { _workbench: true });
+        const activeVault = { id, peer: 'win', name: 'Remote notes', exists: true };
+        reply.result = { ...status, activeVault, vaults: [activeVault], writePolicy: { readOnly: true, writeFolders: null } };
+      }
+    };
+  }, `
+    LocalWorkbench.prototype.supportsRemoteVaults = true;
+    const probe = setInterval(async () => {
+      const select = document.querySelector('#vault-select');
+      if (!document.body.classList.contains('reading') || !select.querySelector('option[value^="cindy-remote:"]')) return;
+      clearInterval(probe);
+      const local = select.value;
+      await document.querySelector('#btn-back').onclick();
+      const toggle = document.querySelector('#share-list input');
+      if (toggle.checked || select.querySelector('option[value^="device:"]')) return;
+      toggle.checked = true;
+      await toggle.onchange();
+      const daily = document.querySelector('#daily-input');
+      daily.value = 'local draft';
+      const remote = select.querySelector('option[value^="cindy-remote:"]');
+      if (!remote?.textContent.includes('Windows / Remote notes · 1abcdef') ||
+          !remote.nextElementSibling?.textContent.includes('Remote notes · 2abcdef')) {
+        document.body.dataset.popupIssue = 'duplicate vault names';
+        return;
+      }
+      // Native popup windows may be white even when the sidebar is dark.
+      // Each group and option needs its own opaque foreground/background pair.
+      for (const theme of ['dark', 'light', 'dark']) {
+        window.__setHostTheme(theme);
+        const rows = document.querySelectorAll('#vault-select :is(option, optgroup), #vault-write-scope option');
+        const dark = theme === 'dark';
+        if (select.querySelectorAll('optgroup').length < 2) { document.body.dataset.popupIssue = 'groups'; return; }
+        for (const row of rows) {
+          const style = getComputedStyle(row);
+          if (row.matches(':checked, :disabled') || row.closest('select:disabled')) continue;
+          if (style.color !== (dark ? 'rgb(242, 242, 245)' : 'rgb(24, 24, 27)') ||
+              style.backgroundColor !== (dark ? 'rgb(24, 24, 27)' : 'rgb(255, 255, 255)')) {
+            document.body.dataset.popupIssue = [theme,row.textContent,style.color,style.backgroundColor].join(' ');
+            return;
+          }
+        }
+      }
+      select.value = remote.value;
+      await select.onchange();
+      if (daily.value || !document.querySelector('#btn-new-note').disabled ||
+          !document.querySelector('#vault-write-settings').classList.contains('hidden') ||
+          !document.querySelector('#remote-sharing').classList.contains('hidden')) return;
+      select.value = local;
+      await select.onchange();
+      if (daily.value === 'local draft' && !document.querySelector('#btn-new-note').disabled) {
+        document.body.dataset.deviceSwitch = 'ok';
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-device-switch="ok"|data-popup-issue=/);
+  assert.doesNotMatch(page.dom.match(/data-popup-issue="[^"]*"/)?.[0] || '', /data-popup-issue/);
+  assert.equal(visibility.localOnly, true);
+  assert.ok(!Object.hasOwn(visibility,'peer'));
+});
+
+test('back to search re-queries saved text and removes notes that no longer match', { skip: !chrome && 'no Chrome found' }, async t => {
+  const page = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), 'needle oldtext');
+  }, `
+    const $ = id => document.querySelector(id);
+    const pause = () => new Promise(resolve => setTimeout(resolve, 35));
+    async function waitFor(test) { for (let n = 0; n < 110; n++) { if (test()) return; await pause(); } throw Error('timeout'); }
+    async function edit(value) {
+      $('#note-list button').click();
+      await waitFor(() => $('#doc .cm-content')?.textContent.includes('needle'));
+      const editor = $('#doc .cm-content');
+      editor.focus();
+      document.getSelection().selectAllChildren(editor);
+      document.execCommand('insertText', false, value);
+      await pause();
+      await $('#btn-back').onclick();
+    }
+    (async () => {
+      await waitFor(() => $('#doc .cm-content')?.textContent.includes('oldtext'));
+      await $('#btn-back').onclick();
+      $('#search-input').value = 'needle';
+      $('#search-form').requestSubmit();
+      await waitFor(() => $('#note-list').textContent.includes('oldtext'));
+      await edit('needle updated');
+      await waitFor(() => $('#note-list').textContent.includes('updated'));
+      await edit('unrelated');
+      await waitFor(() => $('#note-list').textContent.includes('No matching notes'));
+      document.body.dataset.searchAfterSave = 'pass';
+    })();
+  `);
+  await page.waitFor(/data-search-after-save="pass"/);
+});
+
+test('overlapping saves expose both texts and keep the other editor’s version intact', { skip: !chrome && 'no Chrome found' }, async t => {
+  let file;
+  const page = await openInChrome(t, chrome, async ({vault}) => {
+    file = path.join(vault, 'Plan.md');
+    await fs.writeFile(file,'base text');
+    return async (tool) => {
+      if (tool === 'open_note_editor') await fs.writeFile(file,'other device version');
+    };
+  }, `
+    const probe = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-content');
+      if (editor?.textContent === 'base text') {
+        editor.focus();
+        document.execCommand('insertText', false, 'my change ');
+      }
+      if (editor?.textContent.includes('my change') &&
+          !document.querySelector('#edit-conflict').classList.contains('hidden') &&
+          document.querySelector('#conflict-source').textContent === 'other device version') {
+        clearInterval(probe);
+        document.body.dataset.twoVersions = 'ok';
+      }
+    }, 40);
+  `);
+  await page.waitFor(/data-two-versions="ok"/);
+  assert.equal(await fs.readFile(file,'utf8'), 'other device version');
+});

@@ -129,6 +129,11 @@ function resolveVault(params = {}) {
     );
   };
 
+  if (params._sharedPath !== undefined) {
+    const vault = existing.find(v => v.id === explicitReq && v.path === params._sharedPath);
+    if (!vault) throw makeError('SHARE_DENIED', '共享已失效。');
+    return { vault, vaults };
+  }
   if (explicitReq) {
     return { vault: matchRegistered(explicitReq, 'explicit'), vaults };
   }

@@ -675,7 +675,9 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.3.1');
+  assert.equal(manifest.version, '1.4.0');
+  assert.equal(manifest.deviceSync, true);
+  assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.fileOpener, undefined);
   assert.ok(manifest.mcpApps.host.settings.every((setting) => setting.id !== 'md_open_prompt'));
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
@@ -2067,4 +2069,321 @@ test('an edit cannot recreate a deleted note or replace a file that appeared bef
   await fs.unlink(target.abs);
   await assert.rejects(atomicWriteUtf8File(vault, target, 'mine', { expectedMtimeMs: mtimeMs }), { code: 'WRITE_CONFLICT' });
   assert.equal(existsSync(target.abs), false);
+});
+
+// Two resident plugin instances, each with an independent real JSON-RPC worker.
+// Only the Cindy host (device links, native BroadcastChannel and KV) is simulated.
+async function pairedWorkbenches(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-peers-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8');
+  const hosts = new Map();
+  const replies = new Map();
+  for (const name of ['Mac', 'Windows']) {
+    const home = path.join(root, name);
+    const vault = path.join(home, 'Vault');
+    const other = path.join(home, 'Private');
+    await fs.mkdir(path.join(vault, 'Notes'), { recursive: true });
+    await fs.mkdir(other);
+    await fs.writeFile(path.join(vault, 'Notes/Plan.md'), '# ' + name + '\n[[Other]]');
+    await fs.writeFile(path.join(vault, 'Notes/Other.md'), '[[Plan]]');
+    const rpc = vaultWorker(t, vault, { home });
+    const peer = name === 'Mac' ? 'Windows' : 'Mac';
+    const settings = { custom_vaults: [vault, other], daily_folder: 'Journal' };
+    const host = { vault, settings, frames: [], ready: true };
+    hosts.set(name, host);
+    const pending = new Map();
+    class Channel {
+      constructor(channel) { if (channel === 'obsidian-local-workbench-v1') host.channel = this; }
+      postMessage({ id, result }) { pending.get(id)(structuredClone(result.structuredContent)); pending.delete(id); }
+    }
+    const cindy = {
+      onHostMessage(listener) { host.receive = listener; },
+      node: { async request({ method, params }) {
+        const result = await rpc(method, params);
+        return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+      } },
+      async deviceSync(frame) {
+        if (frame.op === 'status') return { ok: true, online: host.ready, peers: [{ deviceId: peer, deviceName: peer }] };
+        const wire = JSON.stringify(frame);
+        assert.ok(Buffer.byteLength(wire) < 64000);
+        host.frames.push(frame);
+        if (frame.op === 'reply') {
+          replies.set(frame.requestId, JSON.parse(wire).data);
+          return { ok: true };
+        }
+        if (!host.ready) return { ok: false, code: 'SYNC_OFFLINE' };
+        assert.equal(frame.peer, peer);
+        const requestId = crypto.randomUUID();
+        await hosts.get(peer).receive({ type: 'device-sync-request', peer: host.sender || name, requestId, data: JSON.parse(wire).data });
+        const data = replies.get(requestId);
+        replies.delete(requestId);
+        if (host.drop) {
+          host.drop = false;
+          return { ok: false, code: 'SYNC_RESULT_UNKNOWN' };
+        }
+        return { ok: true, data };
+      },
+    };
+    host.cindy = cindy;
+    host.call = (tool, args = {}) => new Promise(resolve => {
+      const id = crypto.randomUUID();
+      pending.set(id, resolve);
+      host.channel.onmessage({ data: { kind: 'request', tool, args, id } });
+    });
+    host.restart = () => require('node:vm').runInNewContext(source, {
+      cindy, crypto, BroadcastChannel: Channel, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
+      fetch: async (_, opts) => {
+        if (opts?.method === 'PUT' && !host.settingsUnavailable) Object.assign(settings, JSON.parse(opts.body));
+        return { ok: !host.settingsUnavailable, json: async () => structuredClone(settings) };
+      },
+    });
+    host.restart();
+    const { activeVault } = await host.call('vault_status');
+    host.localOnly = (localOnly, ref = activeVault) => host.call('remote_local_only', {
+      localOnly, vault: ref.id, path: ref.path,
+    });
+    host.readOnly = () => { settings.vault_write_policies = { [vault]: {readOnly:true,writeFolders:null} }; };
+    host.catalog = async () => (await host.call('remote_catalog', { peer })).vaults;
+  }
+  return [hosts.get('Mac'), hosts.get('Windows')];
+}
+
+test('remote discovery and owner permissions are peer-bound, revocable and fail closed', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  assert.equal((await mac.call('remote_devices')).peers[0].name, 'Windows');
+  const initial = await mac.catalog();
+  assert.equal(initial.length, 2);
+  assert.equal(initial[0].access, 'edit');
+  const {vaults} = await win.call('vault_status');
+  await win.localOnly(true, vaults.find(v => v.name === 'Private'));
+  win.readOnly();
+  const catalog = await mac.catalog();
+  assert.equal(catalog.length, 1);
+  const vault = catalog[0].id;
+  const status = await mac.call('vault_status', { vault });
+  assert.equal(status.activeVault.id, vault);
+  assert.equal(status.writePolicy.readOnly, true);
+  assert.doesNotMatch(JSON.stringify([catalog, status]), /Private|obsidian-peers/);
+  const create = { vault, path: 'Denied.md', mode: 'create', content: '', idempotencyKey: crypto.randomUUID() };
+  assert.equal((await mac.call('write_note', create)).errorCode, 'VAULT_READ_ONLY');
+  assert.equal((await mac.call('open_in_obsidian', { vault })).errorCode, 'SHARE_DENIED');
+  mac.sender = 'Another';
+  assert.equal((await mac.call('remote_catalog',{peer:'Windows'})).errorCode, 'SHARE_DENIED');
+  assert.equal((await mac.call('vault_status', { vault })).errorCode, 'SHARE_DENIED');
+  mac.sender = '';
+  win.settingsUnavailable = true;
+  assert.ok((await mac.call('list_files', { vault })).errorCode);
+  win.settingsUnavailable = false;
+  win.ready = false;
+  assert.equal((await win.localOnly(true)).vaults[0].localOnly, true);
+  assert.equal((await mac.call('vault_status', { vault })).errorCode, 'SHARE_DENIED');
+  delete mac.cindy.deviceSync;
+  assert.equal((await mac.call('remote_devices')).available, false);
+  assert.equal((await mac.call('vault_status')).activeVault.path, mac.vault);
+  assert.equal((await mac.call('write_note', create)).errorCode, 'SYNC_OFFLINE');
+  assert.ok(!existsSync(path.join(mac.vault, 'Denied.md')));
+});
+
+test('remote tree, search, links and multi-frame Unicode edits target the owner only', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const [{ id: vault }] = await mac.catalog();
+  const file = 'Notes/Plan.md';
+  const target = path.join(win.vault, file);
+  const listing = await mac.call('list_files', { vault, folder: 'Notes', extension: 'md' });
+  assert.equal(listing.entries.length, 2);
+  const results = await mac.call('search_notes', { vault, query: 'Windows' });
+  assert.equal(results.results[0].path, file);
+  const links = await mac.call('resolve_links', { vault, from: file, targets: ['Other'] });
+  assert.equal(links.links[0].path, 'Notes/Other.md');
+  const opened = await mac.call('open_note_editor', { vault, path: file });
+  assert.equal(opened.note.backlinks.length, 1);
+  assert.equal(opened.source.vault.id, vault);
+  const content = '雪🪴"\\\n'.repeat(16000);
+  const edit = { vault, path: file, content, expectedRevision: opened.source.revision, expectedMtimeMs: opened.source.mtimeMs };
+  win.settings.vault_write_policies = { [win.vault]: { readOnly: false, writeFolders: ['Journal'] } };
+  assert.equal((await mac.call('save_note_source', { ...edit, settings: {} })).errorCode, 'WRITE_OUTSIDE_ALLOWED_FOLDERS');
+  delete win.settings.vault_write_policies;
+  assert.equal((await mac.call('save_note_source', edit)).action, 'edited');
+  assert.equal((await mac.call('read_note_source', { vault, path: file })).source, content);
+  assert.ok(mac.frames.some(f => f.data.op === 'pull'));
+  assert.equal((await mac.call('save_note_source', edit)).errorCode, 'WRITE_CONFLICT');
+  assert.equal(await fs.readFile(target, 'utf8'), content);
+  assert.match(await fs.readFile(path.join(mac.vault, file), 'utf8'), /^# Mac/);
+  const key = crypto.randomUUID();
+  assert.equal((await mac.call('write_note', { vault, path: 'New.md', mode: 'create', content: '', idempotencyKey: key })).path, 'New.md');
+  assert.ok(existsSync(path.join(win.vault, 'New.md')));
+  win.settings.custom_vaults.shift();
+  assert.equal((await mac.call('read_note_source', { vault, path: file })).errorCode, 'SHARE_DENIED');
+});
+
+test('a lost daily reply is reconciled once, never resubmitted automatically or redirected locally', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const [{ id: vault }] = await mac.catalog();
+  const args = { vault, date: '2026-11-02', action: 'add-task', content: 'only once', idempotencyKey: crypto.randomUUID() };
+  mac.drop = true;
+  const lost = await mac.call('daily_note', args);
+  assert.equal(lost.errorCode, 'SYNC_RESULT_UNKNOWN');
+  assert.ok(!lost.writeNotCommitted);
+  assert.equal(mac.frames.filter(f => f.data.op === 'send').length, 1);
+  const receipt = await mac.call('write_receipt', { vault, method: 'daily_note', idempotencyKey: args.idempotencyKey });
+  assert.equal(receipt.state, 'saved');
+  await mac.call('daily_note', args);
+  const day = await mac.call('daily_note', { vault, date: args.date, action: 'read' });
+  assert.equal(day.content.match(/only once/g).length, 1);
+  assert.ok(!existsSync(path.join(mac.vault, day.path)));
+  mac.ready = false;
+  assert.equal((await mac.call('daily_note', args)).errorCode, 'SYNC_OFFLINE');
+});
+
+test('temporary paths stay local and reverse access to registered vaults needs no grants', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const dir = path.join(mac.vault, '..', 'Transient');
+  await fs.mkdir(path.join(dir, '.obsidian'), {recursive:true});
+  await fs.writeFile(path.join(dir,'Check.md'), 'reverse-test');
+  const before = structuredClone(mac.settings);
+  const r = await mac.call('add_vault_path', {path:dir, confirmed:true, temporary:true});
+  assert.equal(r.activeVault.path,dir);
+  assert.equal((await mac.call('vault_status')).activeVault.path,mac.vault);
+  assert.equal((await win.catalog()).some(v => v.name === 'Transient'),false);
+  await fs.writeFile(path.join(mac.vault,'Check.md'), 'reverse-test');
+  const [{id:vault}] = await win.catalog();
+  const note = await win.call('read_note_source',{vault,path:'Check.md'});
+  assert.equal(note.source, 'reverse-test');
+  await win.call('save_note_source',{vault,path:'Check.md',content:'verified',expectedRevision:note.revision,expectedMtimeMs:note.mtimeMs});
+  assert.equal(await fs.readFile(path.join(mac.vault,'Check.md'),'utf8'),'verified');
+  assert.equal(await fs.readFile(path.join(dir,'Check.md'),'utf8'),'reverse-test');
+  assert.deepEqual(mac.settings,before);
+});
+
+test('compact search revalidates cached pages with the owner, including revocation', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const body = '---\nextra: ' + 'x'.repeat(2000) + '\n---\n'+('needle used in search results '.repeat(40)+'\n').repeat(10);
+  for (let i = 0; i < 20; i++) await fs.writeFile(path.join(win.vault, i+'.md'), body);
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,query:'needle',limit:20};
+  const full = await win.call('search_notes', {query:'needle',limit:20,refresh:true});
+  const first = await mac.call('search_notes', args);
+  assert.equal(first.results.length,20);
+  assert.equal(first.results[0].matches.length,1);
+  assert.equal(first.results[0].frontmatter,undefined);
+  const cached = await mac.call('search_notes', args);
+  assert.deepEqual(cached, first);
+  const warm = JSON.parse(win.frames.at(-1).data.part);
+  assert.equal(warm.unchanged,true);
+  const sizes = [full, first, warm].map(v=>Buffer.byteLength(JSON.stringify(v)));
+  t.diagnostic('Full, compact and validated result bytes: '+sizes.join(', '));
+  assert.ok(sizes[1] < sizes[0] / 2 && sizes[2] < sizes[1] / 4);
+  const file = first.results[0].path;
+  const current = await mac.call('read_note_source',{vault,path:file});
+  await mac.call('save_note_source',{vault,path:file,content:'changed',expectedRevision:current.revision,expectedMtimeMs:current.mtimeMs});
+  assert.equal((await mac.call('search_notes',args)).results.length,19);
+  await win.localOnly(true);
+  assert.equal((await mac.call('search_notes',args)).errorCode,'SHARE_DENIED');
+});
+
+test('remote media checks every chunk, retries a lost read and aborts on revision changes', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const bytes = Buffer.alloc(136731,0xfa);
+  const file = path.join(win.vault,'Notes','photo.png');
+  await fs.writeFile(file,bytes);
+  win.readOnly();
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,path:'Notes/Plan.md',reference:'photo.png'};
+  const parts = [];
+  let revision,offset=0;
+  mac.drop = true;
+  do {
+    const part = await mac.call('read_note_image',{...args,revision,offset});
+    assert.equal(part.offset,offset);
+    assert.ok(part.data.length <= 57344);
+    revision = part.revision;
+    parts.push(part.data);
+    offset=part.nextOffset;
+  } while (offset !== null);
+  assert.equal(parts.length,4);
+  assert.ok(bytes.equals(Buffer.from(parts.join(''),'base64')));
+  assert.equal((await mac.call('read_note_image',{...args,knownRevision:revision})).unchanged,true);
+  await fs.appendFile(file,'!');
+  assert.equal((await mac.call('read_note_image',{...args,revision,offset:43008})).errorCode,'IMAGE_CHANGED');
+});
+
+test('remote document save uses a bounded stream, cancels on revoke and never opens an external app', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const bytes = Buffer.alloc(92233,0x41);
+  await fs.writeFile(path.join(win.vault,'Notes','Sample.pdf'),bytes);
+  win.readOnly();
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,path:'Notes/Sample.pdf'};
+  const ops = [], parts = [];
+  let revoke = false;
+  mac.cindy.library = async request => {
+    ops.push(request.op);
+    if (request.op === 'writeBegin') return {ok:true,streamId:'test'};
+    if (request.op === 'writeChunk') {
+      assert.equal(request.seq,parts.length+1);
+      parts.push(Buffer.from(request.content,'base64'));
+      if (revoke) await win.localOnly(true);
+    }
+    if (request.op === 'saveAs') assert.equal(request.name,'Sample.pdf');
+    return {ok:true,bytes:bytes.length};
+  };
+  const saved = await mac.call('open_note_attachment',args);
+  assert.equal(saved.bytes,bytes.length);
+  assert.deepEqual(ops,['open','writeBegin','writeChunk','writeChunk','writeChunk','writeCommit','saveAs','delete']);
+  assert.ok(Buffer.concat(parts).equals(bytes));
+  assert.equal((await mac.call('open_note_attachment',{vault,path:'bad.exe'})).errorCode,'SHARE_DENIED');
+  ops.length=0;
+  parts.length=0;
+  revoke=true;
+  assert.equal((await mac.call('open_note_attachment',args)).errorCode,'SHARE_DENIED');
+  assert.deepEqual(ops,['open','writeBegin','writeChunk','writeAbort','delete']);
+});
+
+test('conflicting edits can create an idempotent sibling without changing the owner version',async t=>{
+  const [mac,win] = await pairedWorkbenches(t);
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,path:'Notes/Plan.md',content:'---\r\ntitle: Test\r\n---\r\n\r\nmy draft',idempotencyKey:crypto.randomUUID()};
+  const copy = await mac.call('save_conflict_copy',args);
+  assert.match(copy.path,/^Notes\/Plan \(conflict .+\)\.md$/);
+  assert.equal((await mac.call('save_conflict_copy',args)).path,copy.path);
+  assert.equal((await fs.readFile(path.join(win.vault,copy.path),'utf8')),args.content);
+  assert.match(await fs.readFile(path.join(win.vault,args.path),'utf8'),/^# Windows/);
+  win.readOnly();
+  const [other]=await mac.catalog();
+  assert.equal((await mac.call('save_conflict_copy',{...args,vault:other.id})).errorCode,'VAULT_READ_ONLY');
+});
+
+test('local-only follows a moved registration including nested vaults and preserves the old path', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const { activeVault } = await win.call('vault_status');
+  win.settings.custom_vaults.push(path.join(win.vault, 'Notes'));
+  win.settings.vault_sharing = [{ id: activeVault.id, path: win.settings.custom_vaults[1],
+    localOnly: true, revision: crypto.randomUUID() }];
+  assert.deepEqual(await mac.catalog(), []);
+  await win.localOnly(false);
+  assert.deepEqual((await mac.catalog()).map(v => v.name), ['Vault', 'Notes']);
+});
+
+test('automatic sharing survives restarts, hides overlapping roots and invalidates stale routes', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const [{id:vault}] = await mac.catalog();
+  win.restart();
+  assert.equal((await mac.catalog())[0].id, vault);
+  const args = {vault,path:'Notes/Plan.md'};
+  assert.match((await mac.call('read_note_source',args)).source,/Windows/);
+  win.settings.custom_vaults.push(path.join(win.vault,'Notes'));
+  await win.localOnly(true);
+  win.restart();
+  assert.deepEqual((await mac.catalog()).map(item => item.name), ['Private']);
+  assert.equal((await mac.call('read_note_source',args)).errorCode,'SHARE_DENIED');
+  await win.localOnly(false);
+  const reopened = await mac.catalog();
+  assert.notEqual(reopened[0].id, vault);
+  assert.equal((await mac.call('read_note_source',args)).errorCode,'SHARE_DENIED');
+  const child = (await win.call('remote_devices')).vaults.find(v=>v.path.endsWith('Notes'));
+  await win.localOnly(true,child);
+  assert.deepEqual((await mac.catalog()).map(item => item.name), ['Private']);
+  win.settings.vault_sharing = 'invalid';
+  assert.ok((await mac.call('remote_catalog',{peer:'Windows'})).errorCode);
 });
