@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Builds the note editor (CodeMirror 6 with live preview) that is inlined into obsidian-vault/ui/page.html.",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
   },
   "dependencies": {
     "@atomic-editor/editor": "0.6.2",
@@ -18,7 +19,8 @@
     "@lezer/common": "1.5.7",
     "@lezer/highlight": "1.2.5",
     "@lezer/markdown": "1.8.3",
-    "@mermaid-js/tiny": "12.4.1"
+    "@mermaid-js/tiny": "12.4.1",
+    "temml": "0.14.1"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

@@ -36,10 +36,14 @@ function normalizeRelPath(rel, requiredExt = '.md') {
   if (rel.includes('\0')) {
     throw makeError('INVALID_PATH', '文件路径包含非法空字节。');
   }
-  let clean = rel.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  let clean = rel.trim().replace(/\\/g, '/');
   if (clean.startsWith('[[') && clean.endsWith(']]')) {
-    clean = clean.slice(2, -2).split('|')[0].split('#')[0].trim().replace(/^\/+/, '');
+    clean = clean.slice(2, -2).split('|')[0].split('#')[0].trim();
   }
+  if (/^(?:\/?[a-z]:|\/\/)/i.test(clean)) {
+    throw makeError('INVALID_PATH', '请使用库内相对路径。');
+  }
+  clean = clean.replace(/^\//, '');
   if (!clean || clean === '.' || clean === '..') {
     throw makeError('INVALID_PATH', '无效的笔记相对路径。');
   }
@@ -74,7 +78,7 @@ function resolveSafeVaultTarget(vaultRealPath, relInput, options = {}) {
     throw makeError('INVALID_PATH', '路径包含非法目录段。');
   }
   const topSeg = segments[0];
-  if (PROTECTED_ROOT_DIRS.has(topSeg) && topSeg !== allowProtectedRoot) {
+  if (PROTECTED_ROOT_DIRS.has(foldPath(topSeg)) && topSeg !== allowProtectedRoot) {
     throw makeError('PROTECTED_PATH', '安全限制：不允许直接访问受保护目录 "' + topSeg + '"。');
   }
 

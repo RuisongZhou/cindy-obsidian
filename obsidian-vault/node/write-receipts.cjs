@@ -51,7 +51,7 @@ async function writeRecord(file, record) {
   }
 }
 
-async function prepareWrite(vault, method, key, payload) {
+async function prepareWrite(vault, method, key, payload, captureHash) {
   const file = receiptFile(vault, method, key);
   if (!file) return { commit: (write) => write() };
   const hash = digest(payload);
@@ -78,7 +78,7 @@ async function prepareWrite(vault, method, key, payload) {
     const temporary = file + '.' + randomUUID() + '.tmp';
     try {
       const result = await write();
-      await writeRecord(temporary, { state: 'saved', hash, result });
+      await writeRecord(temporary, { state: 'saved', hash, result, captureHash });
       await fs.rename(temporary, file);
       return result;
     } catch {
@@ -90,7 +90,7 @@ async function prepareWrite(vault, method, key, payload) {
   return { commit };
 }
 
-async function getWriteReceipt(vault, method, key) {
+async function getWriteReceipt(vault, method, key, captureHash) {
   const file = receiptFile(vault, method, key);
   if (!file) throw Object.assign(new Error('缺少写入请求编号。'), { code: 'INVALID_WRITE_KEY' });
   let record;
@@ -101,6 +101,10 @@ async function getWriteReceipt(vault, method, key) {
   }
   if (!record) return { state: 'missing' };
   if (record.state !== 'saved') return { state: 'unconfirmed', path: record.path };
+  // Receipts from older versions have no capture hash. Keep their replay semantics.
+  if (captureHash && record.captureHash && record.captureHash !== captureHash) {
+    throw Object.assign(new Error('同一请求编号不能用于不同的回复。'), { code: 'IDEMPOTENCY_KEY_REUSED' });
+  }
   return { state: 'saved', path: record.result.path };
 }
 

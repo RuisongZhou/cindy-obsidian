@@ -1,6 +1,6 @@
 {
   "name": "Obsidian Vault",
-  "description": "Work with local Obsidian notes in Cindy: search, cite, follow links, keep Daily Notes, save chats and edit Canvas boards.",
+  "description": "Search, cite and edit Obsidian notes, follow links, keep Daily Notes, save chats and edit Canvas boards. Open vaults on other computers on your account from the sidebar.",
   "whenToUse": "Use when the user wants to browse folders, search, read, create, edit, replace text in, or move local Obsidian notes to trash, manage tags or frontmatter properties, read or update Daily Notes, analyze wikilinks/backlinks/orphans, edit Canvas boards, or open the Obsidian workbench or desktop app.",
   "mainView": { "title": "Obsidian Vault" },
   "tools": {

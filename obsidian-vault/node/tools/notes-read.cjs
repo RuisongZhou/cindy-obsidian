@@ -4,14 +4,14 @@ const fsp = require('node:fs/promises');
 const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = require('node:fs').constants;
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { resolveAttachmentLink, resolveMarkdownFileLink } = require('../lib/attachments.cjs');
+const { relativeAttachmentTarget, resolveAttachmentLink, resolveMarkdownFileLink } = require('../lib/attachments.cjs');
 const { MAX_EDIT_NOTE_BYTES } = require('../lib/constants.cjs');
 const { makeError } = require('../lib/errors.cjs');
 const { parseFrontmatter } = require('../lib/frontmatter.cjs');
 const { extractNoteMetadata, selectNoteRange } = require('../lib/markdown.cjs');
 const { comparePaths, isPathInsideRoot, normalizeRelPath, resolveSafeVaultTarget, safeRealpath } = require('../lib/paths.cjs');
 const { bodyMatches, searchPageOffset } = require('../lib/search.cjs');
-const { readStrictUtf8File } = require('../lib/vault-files.cjs');
+const { fileRevision, readStrictUtf8File } = require('../lib/vault-files.cjs');
 const { scanVaultIndex, getCachedVaultIndex } = require('../lib/vault-index.cjs');
 const { resolveVault, withObsidianCli, vaultRef } = require('../lib/vaults.cjs');
 
@@ -92,7 +92,7 @@ async function loadNote(params, deferMetadata = false) {
   }
 
   const file = await readStrictUtf8File(targetInfo.abs);
-  const noteIdentity = { path: targetInfo.rel, title: path.basename(targetInfo.rel, '.md') };
+  const noteIdentity = { path: targetInfo.rel, title: path.posix.basename(targetInfo.rel).slice(0, -3) };
   if (!idx) return { vault, targetInfo, file, note: noteIdentity, metadataPending: true };
   const meta = extractNoteMetadata(file.text);
 
@@ -136,6 +136,7 @@ function formatNoteSource(vault, target, { text, hasBom, stat }) {
     vault: vaultRef(vault),
     path: target.rel,
     source: text,
+    revision: fileRevision(stat),
     mtimeMs: stat.mtimeMs,
     size: stat.size,
     lineEnding: crlfLines && lfLines ? 'mixed' : crlfLines ? 'crlf' : 'lf',
@@ -145,12 +146,126 @@ function formatNoteSource(vault, target, { text, hasBom, stat }) {
   };
 }
 
+const rankings = new WeakMap();
+
+function rankNotes(idx, vault, { key, query, folderPrefix, tagFilter, propKey, propVal, limit, maxMatches, terms }) {
+  const scored = [];
+  for (const note of idx.notes) {
+    if (folderPrefix && !note.path.normalize('NFC').toLowerCase().startsWith(folderPrefix + '/')) continue;
+    if (tagFilter) {
+      const hasTag = note.tags.some((t) => t.toLowerCase() === tagFilter || t.toLowerCase().startsWith(tagFilter + '/'));
+      if (!hasTag) continue;
+    }
+    if (propKey) {
+      const val = note.frontmatter[propKey];
+      if (val === undefined) continue;
+      if (propVal) {
+        const serialized = Array.isArray(val) ? val.join(' ').toLowerCase() : String(val).toLowerCase();
+        if (!serialized.includes(propVal)) continue;
+      }
+    }
+
+    let score = 0;
+    if (terms.length === 0) {
+      score = 1;
+    } else {
+      const titleLower = note.title.toLowerCase();
+      const pathLower = note.path.toLowerCase();
+      const aliasLower = note.aliases.join(' ').toLowerCase();
+      const tagsLower = note.tags.join(' ').toLowerCase();
+      const headingsLower = note.headings.map((h) => h.text).join(' ').toLowerCase();
+      const bodyLower = note.searchBodyLower;
+
+      let matchedAll = true;
+      for (const term of terms) {
+        let termScore = 0;
+        if (titleLower === term) termScore += 120;
+        else if (titleLower.startsWith(term)) termScore += 80;
+        else if (titleLower.includes(term)) termScore += 55;
+        if (aliasLower.includes(term)) termScore += 45;
+        if (pathLower.includes(term)) termScore += 25;
+        const tagTerm = term.replace(/^#(?=.)/, '');
+        if (tagsLower.includes(tagTerm)) termScore += 30;
+        if (headingsLower.includes(term)) termScore += 25;
+        if (bodyLower && bodyLower.includes(term)) termScore += 15;
+        if (termScore === 0) { matchedAll = false; break; }
+        score += termScore;
+      }
+      if (!matchedAll) continue;
+    }
+    scored.push({ score, note });
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.note.mtimeMs - a.note.mtimeMs || comparePaths(a.note.path, b.note.path));
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
+    vault.path, query, folderPrefix, tagFilter, propKey, propVal, limit, maxMatches,
+    idx.truncatedScan, scored.map(({ score, note }) => [note.path, note.mtimeMs, idx.byPath.get(note.path).ctimeMs, note.size, note.bodyIndexed, score]),
+  ])).digest('hex');
+  return { key, scored, fingerprint };
+}
+
+// 42 KiB stays under the encrypted transport limit after Base64 encoding.
+// A multiple of three keeps all but the last chunk free of Base64 padding.
+const TRANSFER_BYTES = 42 * 1024;
+async function readChunk(vault, target, params, attachment) {
+  const chunkSize = params._smallChunks ? TRANSFER_BYTES : IMAGE_CHUNK_BYTES;
+  const limit = attachment ? 64 * 1024 * 1024 : MAX_IMAGE_BYTES;
+  const offset = params.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset % chunkSize !== 0) {
+    throw makeError('INVALID_OFFSET', '无效的文件分块位置。');
+  }
+  const canonical = safeRealpath(target.abs);
+  if (!canonical || !isPathInsideRoot(vault.path, canonical)) {
+    throw makeError('INVALID_IMAGE_PATH', '图片路径已变更，请重试。');
+  }
+  const file = await fsp.open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const before = await file.stat();
+    const revision = crypto.createHash('sha256')
+      .update([target.rel, before.dev, before.ino, before.size, before.mtimeMs, before.ctimeMs].join('\0'))
+      .digest('hex');
+    if (!before.isFile() || !before.size || before.size > limit) {
+      throw makeError(attachment ? 'INVALID_ATTACHMENT_FILE' : 'INVALID_IMAGE_FILE', attachment ? '文档为空或超过 64 MiB。' : '图片为空或超过 24 MiB。');
+    }
+    if (offset >= before.size || (offset && params.revision !== revision) || safeRealpath(target.abs) !== canonical) {
+      throw makeError(attachment ? 'ATTACHMENT_CHANGED' : 'IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
+    }
+    if (!offset && params.knownRevision === revision) return { unchanged: true };
+    const bytes = Buffer.alloc(Math.min(chunkSize, before.size - offset));
+    let read = 0;
+    while (read < bytes.length) {
+      const { bytesRead } = await file.read(bytes, read, bytes.length - read, offset + read);
+      if (!bytesRead) break;
+      read += bytesRead;
+    }
+    const after = await file.stat();
+    if (read !== bytes.length || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs || before.size !== after.size) {
+      throw makeError(attachment ? 'ATTACHMENT_CHANGED' : 'IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
+    }
+    return {
+      mime: IMAGE_MIME.get(path.posix.extname(target.rel).toLowerCase()),
+      size: before.size, offset,
+      data: bytes.toString('base64'),
+      revision,
+      nextOffset: offset + read < before.size ? offset + read : null,
+    };
+  } finally {
+    await file.close();
+  }
+}
+
 const handlers = {
+  async read_attachment_chunk(params) {
+    const { vault } = resolveVault(params);
+    const target = relativeAttachmentTarget(vault.path, params.path);
+    return readChunk(vault, target, params, true);
+  },
   async search_notes(params = {}) {
     const { vault } = resolveVault(params);
     const idx = await scanVaultIndex(vault.path, Boolean(params.refresh));
     const query = typeof params.query === 'string' ? params.query.trim() : '';
-    const folderPrefix = typeof params.folder === 'string' ? params.folder.trim().replace(/^\/+|\/+$/g, '').toLowerCase() : '';
+    const folderPrefix = typeof params.folder === 'string'
+      ? params.folder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').normalize('NFC').toLowerCase() : '';
     const tagFilter = typeof params.tag === 'string' ? params.tag.trim().replace(/^#+/, '').toLowerCase() : '';
     const propKey = typeof params.propertyKey === 'string' ? params.propertyKey.trim() : '';
     const propVal = params.propertyValue !== undefined ? String(params.propertyValue).trim().toLowerCase() : '';
@@ -158,59 +273,14 @@ const handlers = {
     const maxMatches = Math.trunc(Math.min(Math.max(Number(params.maxMatchesPerNote) || 8, 1), 20));
     const terms = query ? query.toLowerCase().split(/\s+/).filter(Boolean) : [];
 
-    const scored = [];
-    for (const note of idx.notes) {
-      if (folderPrefix && !note.path.toLowerCase().startsWith(folderPrefix + '/') && note.folder.toLowerCase() !== folderPrefix) continue;
-      if (tagFilter) {
-        const hasTag = note.tags.some((t) => t.toLowerCase() === tagFilter || t.toLowerCase().startsWith(tagFilter + '/'));
-        if (!hasTag) continue;
-      }
-      if (propKey) {
-        const val = note.frontmatter[propKey];
-        if (val === undefined) continue;
-        if (propVal) {
-          const serialized = Array.isArray(val) ? val.join(' ').toLowerCase() : String(val).toLowerCase();
-          if (!serialized.includes(propVal)) continue;
-        }
-      }
-
-      let score = 0;
-      if (terms.length === 0) {
-        score = 1;
-      } else {
-        const titleLower = note.title.toLowerCase();
-        const pathLower = note.path.toLowerCase();
-        const aliasLower = note.aliases.join(' ').toLowerCase();
-        const tagsLower = note.tags.join(' ').toLowerCase();
-        const headingsLower = note.headings.map((h) => h.text).join(' ').toLowerCase();
-        const bodyLower = note.searchBodyLower;
-
-        let matchedAll = true;
-        for (const term of terms) {
-          let termScore = 0;
-          if (titleLower === term) termScore += 120;
-          else if (titleLower.startsWith(term)) termScore += 80;
-          else if (titleLower.includes(term)) termScore += 55;
-          if (aliasLower.includes(term)) termScore += 45;
-          if (pathLower.includes(term)) termScore += 25;
-          const tagTerm = term.replace(/^#(?=.)/, '');
-          if (tagsLower.includes(tagTerm)) termScore += 30;
-          if (headingsLower.includes(term)) termScore += 25;
-          if (bodyLower && bodyLower.includes(term)) termScore += 15;
-          if (termScore === 0) { matchedAll = false; break; }
-          score += termScore;
-        }
-        if (!matchedAll) continue;
-
-      }
-      scored.push({ score, note });
+    // A cursor still has to match the exact search and snapshot. Keep only one ranking per index.
+    const key = JSON.stringify([query, folderPrefix, tagFilter, propKey, propVal, limit, maxMatches]);
+    let ranking = rankings.get(idx);
+    if (ranking?.key !== key) {
+      ranking = rankNotes(idx, vault, { key, query, folderPrefix, tagFilter, propKey, propVal, limit, maxMatches, terms });
+      rankings.set(idx, ranking);
     }
-
-    scored.sort((a, b) => b.score - a.score || b.note.mtimeMs - a.note.mtimeMs || comparePaths(a.note.path, b.note.path));
-    const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
-      vault.path, query, folderPrefix, tagFilter, propKey, propVal, limit, maxMatches,
-      idx.truncatedScan, scored.map(({ score, note }) => [note.path, note.mtimeMs, note.size, note.bodyIndexed, score]),
-    ])).digest('hex');
+    const { scored, fingerprint } = ranking;
     const offset = searchPageOffset(params.cursor, fingerprint, limit);
     if (offset && offset >= scored.length) throw makeError('INVALID_CURSOR', '分页游标已超出搜索结果。');
     const results = scored.slice(offset, offset + limit).map(({ score, note }) => {
@@ -257,6 +327,7 @@ const handlers = {
       mtime: stat.mtime.toISOString(),
       mtimeMs: stat.mtimeMs,
       size: stat.size,
+      bodyOffset: meta.rawBlock.length,
       selectedHeading,
       selectedHeadingPath: scope.type === 'heading' ? scope.path : undefined,
       selectedBlock: scope.type === 'block' ? scope.id : undefined,
@@ -290,7 +361,8 @@ const handlers = {
     // already has, say so instead of sending the whole text again.
     if (Number.isFinite(params.knownMtimeMs)) {
       const current = await fsp.lstat(target.abs);
-      if (current.isFile() && !current.isSymbolicLink() && Math.abs(current.mtimeMs - params.knownMtimeMs) <= 1 &&
+      if (current.isFile() && !current.isSymbolicLink() && current.mtimeMs === params.knownMtimeMs &&
+          (params.knownRevision === undefined || fileRevision(current) === params.knownRevision) &&
           (params.knownSize === undefined || params.knownSize === current.size)) {
         return { vault: vaultRef(vault), path: target.rel, unchanged: true, mtimeMs: current.mtimeMs, size: current.size };
       }
@@ -303,47 +375,11 @@ const handlers = {
     const { vault } = resolveVault(params);
     const note = resolveSafeVaultTarget(vault.path, params.path, { requiredExt: '.md', mustExist: true });
     const offset = params.offset ?? 0;
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset % IMAGE_CHUNK_BYTES !== 0) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset % (params._smallChunks ? TRANSFER_BYTES : IMAGE_CHUNK_BYTES) !== 0) {
       throw makeError('INVALID_IMAGE_OFFSET', '无效的图片读取位置。');
     }
     const target = await resolveImage(vault, note, params.reference, params.wiki === true, !offset && params.refresh === true);
-    const canonical = safeRealpath(target.abs);
-    if (!canonical || !isPathInsideRoot(vault.path, canonical)) {
-      throw makeError('INVALID_IMAGE_PATH', '图片路径已变更，请重试。');
-    }
-    const file = await fsp.open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    try {
-      const before = await file.stat();
-      const revision = crypto.createHash('sha256')
-        .update([target.rel, before.dev, before.ino, before.size, before.mtimeMs, before.ctimeMs].join('\0'))
-        .digest('hex');
-      if (!before.isFile() || !before.size || before.size > MAX_IMAGE_BYTES) {
-        throw makeError('INVALID_IMAGE_FILE', '图片为空或超过 24 MiB。');
-      }
-      if (offset >= before.size || (offset && params.revision !== revision) || safeRealpath(target.abs) !== canonical) {
-        throw makeError('IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
-      }
-      if (!offset && params.knownRevision === revision) return { unchanged: true };
-      const bytes = Buffer.alloc(Math.min(IMAGE_CHUNK_BYTES, before.size - offset));
-      let read = 0;
-      while (read < bytes.length) {
-        const { bytesRead } = await file.read(bytes, read, bytes.length - read, offset + read);
-        if (!bytesRead) break;
-        read += bytesRead;
-      }
-      const after = await file.stat();
-      if (read !== bytes.length || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs || before.size !== after.size) {
-        throw makeError('IMAGE_CHANGED', '图片在读取期间有变更，请重试。');
-      }
-      return {
-        mime: IMAGE_MIME.get(path.posix.extname(target.rel).toLowerCase()),
-        data: bytes.toString('base64'),
-        revision,
-        nextOffset: offset + read < before.size ? offset + read : null,
-      };
-    } finally {
-      await file.close();
-    }
+    return readChunk(vault, target, params, false);
   },
 
   // Which vault files [[wiki links]] point to, for the workbench editor.
@@ -457,7 +493,7 @@ const handlers = {
 
     let note = null;
     if (typeof params.path === 'string' && params.path.trim()) {
-      const clean = normalizeRelPath(params.path, '.md').toLowerCase();
+      const clean = normalizeRelPath(params.path, '.md').normalize('NFC').toLowerCase();
       note = idx.byRelLower.get(clean) || null;
     } else if (typeof params.title === 'string' && params.title.trim()) {
       const resolved = idx.resolveLinkTarget(params.title);
@@ -537,7 +573,7 @@ const handlers = {
     const twoHopMap = new Map();
     for (const o of outlinks) {
       if (!o.resolvedPath) continue;
-      const mid = idx.byRelLower.get(o.resolvedPath.toLowerCase());
+      const mid = idx.byRelLower.get(o.resolvedPath.normalize('NFC').toLowerCase());
       if (!mid) continue;
       for (const wl2 of [...mid.wikilinks, ...mid.embeds]) {
         const { note: hop2 } = idx.resolveLinkTarget(wl2.target, mid.folder);

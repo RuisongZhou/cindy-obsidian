@@ -1,86 +1,223 @@
 // Markdown structure scanning, headings, block IDs and literal replacement.
+// Block-level CommonMark/GFM/LaTeX structure is parsed by the bundled `@lezer/markdown`
+// + `GFM` + `mathSyntax` parser (`./markdown-parser.cjs`), the exact same parser used
+// by the CodeMirror 6 live editor.
 
 const { makeError } = require('./errors.cjs');
 const { parseFrontmatter } = require('./frontmatter.cjs');
+const { parseMarkdownTree } = require('./markdown-parser.cjs');
 
-// Fence-aware Markdown line scanner: returns line offsets, skips ``` and ~~~ fenced code blocks!
+const ATX_LEVELS = {
+  ATXHeading1: 1,
+  ATXHeading2: 2,
+  ATXHeading3: 3,
+  ATXHeading4: 4,
+  ATXHeading5: 5,
+  ATXHeading6: 6,
+};
+
+const SETEXT_LEVELS = {
+  SetextHeading1: 1,
+  SetextHeading2: 2,
+};
+
+const HTML_BLOCK_NODES = new Set(['HTMLBlock', 'CommentBlock', 'ProcessingInstructionBlock']);
+
+function lineIndexAt(lines, offset) {
+  let lo = 0;
+  let hi = lines.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (lines[mid].lfStart <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(0, hi);
+}
+
+// Mask AST byte ranges (fenced/indented code, display/inline math, inline code, HTML blocks)
+// while preserving line breaks so inline tag/wikilink regexes never see code/math content
+// and never pair currency `$` across adjacent table cells.
+function buildNonCodeText(lfBody, maskedRanges) {
+  if (!maskedRanges.length) return lfBody;
+  let out = '';
+  let cursor = 0;
+  for (let i = 0; i < maskedRanges.length; i++) {
+    const [from, to] = maskedRanges[i];
+    if (from > cursor) out += lfBody.slice(cursor, from);
+    if (to > cursor) {
+      const start = Math.max(from, cursor);
+      const slice = lfBody.slice(start, to);
+      const newlines = slice.match(/\n/g);
+      out += newlines ? '\n'.repeat(newlines.length) : ' ';
+      cursor = to;
+    }
+  }
+  if (cursor < lfBody.length) out += lfBody.slice(cursor);
+  return out;
+}
+
+// AST-backed Markdown structure scanner: returns original-offset lines, top-level headings,
+// tasks, non-code/math/html text, and unclosed-fence state.
 function scanMarkdownStructure(body) {
   const lines = [];
   let pos = 0;
+  let lfPos = 0;
   while (pos <= body.length) {
-    const nextLf = body.indexOf('\n', pos);
-    if (nextLf === -1) {
-      lines.push({ text: body.slice(pos), start: pos, end: body.length, fullEnd: body.length });
+    let lineEnd = pos;
+    while (lineEnd < body.length) {
+      const ch = body.charCodeAt(lineEnd);
+      if (ch === 10 || ch === 13) break;
+      lineEnd++;
+    }
+    const text = body.slice(pos, lineEnd);
+    if (lineEnd === body.length) {
+      lines.push({ text, start: pos, end: lineEnd, fullEnd: lineEnd, lfStart: lfPos });
       break;
     }
-    const hasCr = nextLf > pos && body[nextLf - 1] === '\r';
-    const lineEnd = hasCr ? nextLf - 1 : nextLf;
-    lines.push({ text: body.slice(pos, lineEnd), start: pos, end: lineEnd, fullEnd: nextLf + 1 });
-    pos = nextLf + 1;
+    const nextPos = body.charCodeAt(lineEnd) === 13 && body.charCodeAt(lineEnd + 1) === 10
+      ? lineEnd + 2
+      : lineEnd + 1;
+    lines.push({ text, start: pos, end: lineEnd, fullEnd: nextPos, lfStart: lfPos });
+    lfPos += text.length + 1;
+    pos = nextPos;
     if (pos === body.length) break;
   }
 
-  const headings = [];
+  // Normalize CRLF and standalone CR to LF for `@lezer/markdown` (matching CommonMark 2.2,
+  // CodeMirror 6, and preview rendering), while mapping every AST node back to exact `body` offsets.
+  const endsWithBreak = body.length > 0 && (body.charCodeAt(body.length - 1) === 10 || body.charCodeAt(body.length - 1) === 13);
+  const lfBody = body.includes('\r')
+    ? lines.map((ln) => ln.text).join('\n') + (endsWithBreak ? '\n' : '')
+    : body;
+
+  const headingBounds = [];
   const tasks = { total: 0, open: 0, done: 0, openItems: [] };
-  const nonCodeChunks = [];
-  let inFence = null; // { char: '`' | '~', len: number }
+  const maskedRanges = [];
+  let nextMathBlockId = 0;
+  let unclosedFence = false;
+  let unclosedFenceCloser = '';
+
+  const tree = parseMarkdownTree(lfBody);
+  tree.iterate({
+    enter(node) {
+      const { name, from, to } = node;
+      if (to <= from) return;
+      if (name === 'FencedCode' || name === 'CodeBlock') {
+        const firstLine = lineIndexAt(lines, from);
+        const lastLine = lineIndexAt(lines, to - 1);
+        for (let k = firstLine; k <= lastLine; k++) lines[k].inFence = true;
+        maskedRanges.push([from, to]);
+        // Only a top-level unclosed fenced code block needs a matching closer when appending at EOF;
+        // fences inside blockquotes or list items terminate automatically on dedent/blank line.
+        if (name === 'FencedCode' && node.node.parent?.name === 'Document' && lastLine === lines.length - 1) {
+          const marks = node.node.getChildren('CodeMark');
+          if (marks.length < 2) {
+            unclosedFence = true;
+            unclosedFenceCloser = marks[0] ? lfBody.slice(marks[0].from, marks[0].to) : '```';
+          }
+        }
+        return false;
+      }
+      if (name === 'MathBlock') {
+        const firstLine = lineIndexAt(lines, from);
+        const lastLine = lineIndexAt(lines, to - 1);
+        const blockId = ++nextMathBlockId;
+        for (let k = firstLine; k <= lastLine; k++) {
+          lines[k].inMath = true;
+          lines[k].mathBlockId = blockId;
+        }
+        maskedRanges.push([from, to]);
+        return false;
+      }
+      if (HTML_BLOCK_NODES.has(name)) {
+        const firstLine = lineIndexAt(lines, from);
+        const lastLine = lineIndexAt(lines, to - 1);
+        for (let k = firstLine; k <= lastLine; k++) lines[k].inHtml = true;
+        maskedRanges.push([from, to]);
+        return false;
+      }
+      if (name === 'InlineCode' || name === 'InlineMath') {
+        maskedRanges.push([from, to]);
+        return false;
+      }
+      if (node.node.parent?.name === 'Document') {
+        const atxLevel = ATX_LEVELS[name];
+        if (atxLevel) {
+          const marks = node.node.getChildren('HeaderMark');
+          const contentStart = marks.length > 0 ? marks[0].to : from;
+          const contentEnd = marks.length > 1 ? marks[marks.length - 1].from : to;
+          const cleanHeading = lfBody.slice(contentStart, contentEnd).trim();
+          const lineIndex = lineIndexAt(lines, from);
+          headingBounds.push({
+            level: atxLevel,
+            text: cleanHeading,
+            empty: !cleanHeading,
+            lineIndex,
+            startOffset: lines[lineIndex].start,
+            afterHeadingOffset: lines[lineIndex].fullEnd,
+          });
+          return;
+        }
+        const setextLevel = SETEXT_LEVELS[name];
+        if (setextLevel) {
+          const firstLine = lineIndexAt(lines, from);
+          const lastLine = lineIndexAt(lines, to - 1);
+          const mark = node.node.getChild('HeaderMark');
+          const underlineLine = mark ? lineIndexAt(lines, mark.from) : lastLine;
+          const setextText = lines
+            .slice(firstLine, underlineLine)
+            .map((item) => item.text.trim())
+            .join('\n')
+            .trim();
+          if (setextText) {
+            headingBounds.push({
+              level: setextLevel,
+              text: setextText,
+              empty: false,
+              lineIndex: firstLine,
+              endLineIndex: lastLine,
+              startOffset: lines[firstLine].start,
+              afterHeadingOffset: lines[lastLine].fullEnd,
+              setext: true,
+            });
+          }
+          return;
+        }
+      }
+    },
+  });
 
   for (let idx = 0; idx < lines.length; idx++) {
     const ln = lines[idx];
-    const fenceMatch = ln.text.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-    if (!inFence) {
-      if (fenceMatch) {
-        const marker = fenceMatch[1];
-        const info = fenceMatch[2];
-        if (marker[0] !== '`' || !info.includes('`')) {
-          inFence = { char: marker[0], len: marker.length };
-          ln.inFence = true;
-          continue;
-        }
-      }
-      // ATX Heading (supports optional closing # sequence per CommonMark)
-      const hm = ln.text.match(/^\s{0,3}(#{1,6})(?:[ \t]+(.*?))??(?:[ \t]+#+[ \t]*)?$/);
-      if (hm && (hm[2] !== undefined || ln.text.trim() === hm[1])) {
-        const cleanHeading = (hm[2] || '').trim();
-        if (cleanHeading) {
-          headings.push({
-            level: hm[1].length,
-            text: cleanHeading,
-            lineIndex: idx,
-            startOffset: ln.start,
-            afterHeadingOffset: ln.fullEnd,
-          });
-        }
-      }
-      const tm = ln.text.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/);
-      if (tm) {
-        tasks.total++;
-        if (tm[1] === ' ') {
-          tasks.open++;
-          if (tasks.openItems.length < 20) tasks.openItems.push(tm[2].trim());
-        } else {
-          tasks.done++;
-        }
-      }
-      nonCodeChunks.push(ln.text.replace(/`[^`]*`/g, ' '));
-    } else {
-      ln.inFence = true;
-      if (!fenceMatch) continue;
-      const marker = fenceMatch[1];
-      const trailing = fenceMatch[2].trim();
-      if (marker[0] === inFence.char && marker.length >= inFence.len && trailing === '') {
-        inFence = null;
+    if (ln.inFence || ln.inMath || ln.inHtml) continue;
+    const tm = ln.text.match(/^[ \t]*[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/s);
+    if (tm) {
+      tasks.total++;
+      if (tm[1] === ' ') {
+        tasks.open++;
+        if (tasks.openItems.length < 20) tasks.openItems.push(tm[2].trim());
+      } else {
+        tasks.done++;
       }
     }
   }
 
   const parents = [];
-  for (const heading of headings) {
+  for (const heading of headingBounds) {
     while (parents.length && parents.at(-1).level >= heading.level) parents.pop();
     parents.push(heading);
-    heading.path = parents.map((item) => item.text);
+    if (!heading.empty) heading.path = parents.filter((item) => !item.empty).map((item) => item.text);
   }
-  return { lines, headings, tasks, nonCodeText: nonCodeChunks.join('\n'), unclosedFence: Boolean(inFence) };
+  const headings = headingBounds.filter((heading) => !heading.empty);
+  return {
+    lines,
+    headings,
+    headingBounds,
+    tasks,
+    nonCodeText: buildNonCodeText(lfBody, maskedRanges),
+    unclosedFence,
+    unclosedFenceCloser,
+  };
 }
 
 function extractNoteMetadata(raw) {
@@ -163,11 +300,12 @@ function findSectionRange(body, headingQuery = '', headingPath) {
   }
 
   const target = matches[0];
-  const targetIdxInHeadings = struct.headings.indexOf(target);
+  const bounds = struct.headingBounds ?? struct.headings;
+  const targetIdxInBounds = bounds.indexOf(target);
   let sectionEndOffset = body.length;
-  for (let i = targetIdxInHeadings + 1; i < struct.headings.length; i++) {
-    if (struct.headings[i].level <= target.level) {
-      sectionEndOffset = struct.headings[i].startOffset;
+  for (let i = targetIdxInBounds + 1; i < bounds.length; i++) {
+    if (bounds[i].level <= target.level) {
+      sectionEndOffset = bounds[i].startOffset;
       break;
     }
   }
@@ -190,7 +328,7 @@ function modifyBodyUnderHeading(body, headingQuery, insertionRaw, mode, headingP
 
   if (!sec.found) {
     if (headingPath !== undefined) throw makeError('HEADING_NOT_FOUND', '未找到完整标题路径：' + headingPath.join(' → '));
-    const fenceClosure = sec.struct.unclosedFence ? eol + '```' + eol : '';
+    const fenceClosure = sec.struct.unclosedFence ? eol + (sec.struct.unclosedFenceCloser || '```') + eol : '';
     const headingLine = /^#{1,6}\s/.test(headingQuery.trim())
       ? headingQuery.trim()
       : '## ' + headingQuery.trim();
@@ -198,7 +336,7 @@ function modifyBodyUnderHeading(body, headingQuery, insertionRaw, mode, headingP
     return (baseTrimmed ? baseTrimmed + eol + eol : '') + headingLine + eol + eol + payload + eol;
   }
 
-  const prefix = body.slice(0, sec.afterHeadingOffset) + (sec.afterHeadingOffset === body.length && !body.endsWith('\n') ? eol : '');
+  const prefix = body.slice(0, sec.afterHeadingOffset) + (sec.afterHeadingOffset === body.length && !/[\r\n]$/.test(body) ? eol : '');
   const middle = body.slice(sec.afterHeadingOffset, sec.endOffset);
   const suffix = body.slice(sec.endOffset);
 
@@ -211,7 +349,7 @@ function modifyBodyUnderHeading(body, headingQuery, insertionRaw, mode, headingP
   }
   // append-heading: preserve exact middle bytes except trailing blank lines right before next heading
   const midStruct = scanMarkdownStructure(middle);
-  const safeMid = midStruct.unclosedFence ? middle + eol + '```' : middle;
+  const safeMid = midStruct.unclosedFence ? middle + eol + (midStruct.unclosedFenceCloser || '```') : middle;
   const trimmedMid = safeMid.replace(/(\r?\n)+$/, '');
   return (
     prefix +
@@ -225,8 +363,12 @@ function modifyBodyUnderHeading(body, headingQuery, insertionRaw, mode, headingP
 function findBlockRange(body, reference) {
   const id = typeof reference === 'string' ? reference.trim().replace(/^\^/, '') : '';
   if (!/^[A-Za-z0-9-]{1,128}$/.test(id)) throw makeError('INVALID_BLOCK_ID', '请输入有效的块 ID，例如 ^meeting-summary。');
-  const { lines, headings } = scanMarkdownStructure(body);
-  const headingLines = new Set(headings.map((heading) => heading.lineIndex));
+  const { lines, headingBounds, headings } = scanMarkdownStructure(body);
+  const headingLines = new Set();
+  for (const heading of (headingBounds ?? headings)) {
+    const endIdx = heading.endLineIndex ?? heading.lineIndex;
+    for (let k = heading.lineIndex; k <= endIdx; k++) headingLines.add(k);
+  }
   const markers = [];
   const quotedCodeLines = new Set();
   let quotedFence = null;
@@ -234,19 +376,20 @@ function findBlockRange(body, reference) {
     const quote = /^(?: {0,3}>[ \t]?)+/.exec(line.text);
     if (!quote) quotedFence = null;
     else if (!line.inFence) {
-      const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.text.slice(quote[0].length));
+      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line.text.slice(quote[0].length));
+      const fenceTail = fence ? line.text.slice(quote[0].length + fence[0].length) : '';
       if (quotedFence) {
         quotedCodeLines.add(index);
-        if (fence?.[1].startsWith(quotedFence) && !fence[2].trim()) quotedFence = null;
+        if (fence?.[1].startsWith(quotedFence) && !fenceTail.trim()) quotedFence = null;
         continue;
       }
-      if (fence && (fence[1][0] === '~' || !fence[2].includes('`'))) {
+      if (fence && (fence[1][0] === '~' || !fenceTail.includes('`'))) {
         quotedFence = fence[1];
         quotedCodeLines.add(index);
         continue;
       }
     }
-    if (line.inFence || headingLines.has(index) || /^(?: {4}|\t)/.test(line.text)) continue;
+    if (line.inFence || line.inMath || line.inHtml || headingLines.has(index) || /^(?: {4}|\t)/.test(line.text)) continue;
     const marker = /(?:^|[ \t]+)\^([A-Za-z0-9-]+)[ \t]*$/.exec(line.text);
     if (marker?.[1] === id) markers.push({ index, marker });
   }
@@ -264,14 +407,18 @@ function findBlockRange(body, reference) {
     }
   }
   const separator = /^(?: {0,3})(?:[-*_][ \t]*){3,}$/;
-  const isContent = (n) => n >= 0 && !lines[n].inFence && !quotedCodeLines.has(n) && !headingLines.has(n) &&
+  const standaloneMathBlock = standalone && last >= 0 && lines[last].inMath ? lines[last].mathBlockId : 0;
+  const isContent = (n) => n >= 0 && !lines[n].inFence && !lines[n].inHtml && !quotedCodeLines.has(n) && !headingLines.has(n) &&
+    (standaloneMathBlock ? lines[n].mathBlockId === standaloneMathBlock : !lines[n].inMath) &&
     Boolean(lines[n].text.trim()) && !separator.test(lines[n].text) &&
     !/^\s*\^[A-Za-z0-9-]+\s*$/.test(lines[n].text);
   if (!isContent(last)) throw makeError('UNSUPPORTED_BLOCK', '该块 ID 没有可安全定位的正文。');
   const listPrefix = /^[ \t]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/;
   const quotePrefix = /^[ \t]*>[ \t]?/;
   let first = last;
-  if (standalone || (!listPrefix.test(prefix) && !quotePrefix.test(prefix))) {
+  if (standaloneMathBlock) {
+    while (first > 0 && lines[first - 1].mathBlockId === standaloneMathBlock) first--;
+  } else if (standalone || (!listPrefix.test(prefix) && !quotePrefix.test(prefix))) {
     while (isContent(first - 1) &&
       (standalone || (!listPrefix.test(lines[first - 1].text) && !quotePrefix.test(lines[first - 1].text))) &&
       !/\s\^[A-Za-z0-9-]+\s*$/.test(lines[first - 1].text)) first--;

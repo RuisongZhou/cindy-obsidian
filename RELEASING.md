@@ -7,10 +7,11 @@
 ## 第三方公开市场
 
 1. 检查 `obsidian-vault/ghost.json`。保留已使用的插件 ID，更新版本号。后续提审须在顶层 `releaseNotes` 用纯文本说明相对上一已上架版本的变化。
-2. 用 `ghost_forge_pack({ dir: "<源码绝对路径>/obsidian-vault" })` 生成 `.cindy`。同版本内容有修改时重新打包。Forge 生成的是本地未签名安装包。
-3. 在实际运行 Cindy 的电脑上安装这个版本，用临时知识库完成下方验收。在安装确认里核对 Node 工作进程、目录选择、覆盖确认、工作台任务上下文和草稿、随包 Skill 等声明。
-4. 对确切的本地开发实例运行 `ghost_contribution_prepare({ ghost_id: "obsidian-vault", namespace: "local" })`，核对版本、来源、更新说明和阻塞项。它只做预检。预检通过后，由发布账号在 Cindy 提交审核，再从「发布插件」查看状态。服务端受理后占用版本号，同一插件同时只能有一个待审版本。
-5. 确认审核通过且市场已能找到目标版本后，再更新 README 的安装说明。
+2. 打包前先在干净检出或仓库根目录运行产物一致性校验与回归测试：`npm --prefix scripts/editor ci --ignore-scripts && npm --prefix scripts/editor run check`，以及 `node --test tests/worker.test.cjs tests/workbench-page.test.cjs`（确认 `ui/page.html`、`ui/local-workbench.*`、`ui/mermaid-vendor.js` 与 `THIRD_PARTY_NOTICES.md` 逐字节一致）。
+3. 用 `ghost_forge_pack({ dir: "<源码绝对路径>/obsidian-vault" })` 生成 `.cindy`。同版本内容有修改时重新打包。Forge 生成的是本地未签名安装包。
+4. 在实际运行 Cindy 的电脑上安装这个版本，用临时知识库完成下方验收。在安装确认里核对 Node 工作进程、目录选择、覆盖确认、工作台任务上下文和草稿、随包 Skill 等声明。
+5. 对确切的本地开发实例运行 `ghost_contribution_prepare({ ghost_id: "obsidian-vault", namespace: "local" })`，核对版本、来源、更新说明和阻塞项。它只做预检。预检通过后，由发布账号在 Cindy 提交审核，再从「发布插件」查看状态。服务端受理后占用版本号，同一插件同时只能有一个待审版本。
+6. 确认审核通过且市场已能找到目标版本后，再更新 README 的安装说明。
 
 源码许可和图标素材来源需由维护者确认后再对外发布。本仓当前未声明许可证。确认已有 `assets/icon.png` 的来源与公开分发权，并核对是否可用作插件图标。
 

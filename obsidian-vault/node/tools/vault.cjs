@@ -259,7 +259,7 @@ const handlers = {
 
     matches.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.note.mtimeMs - a.note.mtimeMs));
     const items = matches.slice(0, 8).map(({ note }, i) => {
-      const sameTitleCount = (idx.byTitleLowerList.get(note.title.toLowerCase()) || []).length;
+      const sameTitleCount = (idx.byTitleLowerList.get(note.title.normalize('NFC').toLowerCase()) || []).length;
       const linkTarget = sameTitleCount > 1 ? note.path.replace(/\.md$/i, '') + '|' + note.title : note.title;
       const insertText = refStyle === 'path'
         ? '[Obsidian: ' + note.path + ']'

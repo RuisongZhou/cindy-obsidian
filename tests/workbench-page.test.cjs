@@ -29,9 +29,11 @@ function findChrome() {
 
 // The page normally talks to the plugin through a same-origin channel. Here it talks to this test server,
 // which hands every tool call to the real worker and remembers it.
-const transport = `
+const buildLocalTransport = (mermaidBody = 'return ProductionLocalWorkbench.prototype.loadMermaid.call(this);') => `
+import { LocalWorkbench as ProductionLocalWorkbench } from './local-transport-prod.js';
 export class LocalWorkbench {
   supportsExternalImages = true;
+  loadMermaid() { ${mermaidBody} }
   #context = { locale: 'en' };
   async connect() {
     const status = await this.#call('vault_status', {});
@@ -39,6 +41,14 @@ export class LocalWorkbench {
     this.ontoolresult?.({ structuredContent: { status: status.structuredContent, initialNote: { path: 'Plan.md' } } });
   }
   constructor() {
+    window.__setHostTheme = (theme) => {
+      this.#context = { ...this.#context, theme };
+      this.onhostcontextchanged?.();
+    };
+    window.__setHostLocale = (locale) => {
+      this.#context = { ...this.#context, locale };
+      this.onhostcontextchanged?.();
+    };
     // The test reads the page from here instead of waiting on the browser's own clock.
     setInterval(() => fetch('/dom', { method: 'POST', body: document.documentElement.outerHTML }), 150);
   }
@@ -55,9 +65,60 @@ export class LocalWorkbench {
 }
 `;
 
-async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload = '') {
+const mockExtApps = `
+export class App {
+  #context = { locale: 'en' };
+  constructor() {
+    window.__setHostLocale = (locale) => {
+      this.#context = { ...this.#context, locale };
+      this.onhostcontextchanged?.();
+    };
+    setInterval(() => fetch('/dom', { method: 'POST', body: document.documentElement.outerHTML }), 150);
+  }
+  async connect() {
+    const status = await this.#call('vault_status', {});
+    this.ontoolresult?.({ structuredContent: { status: status.structuredContent, initialNote: { path: 'Plan.md' } } });
+  }
+  getHostContext() { return this.#context; }
+  async #call(tool, args) {
+    const reply = await fetch('/rpc', { method: 'POST', body: JSON.stringify({ tool, args }) });
+    const { result, error } = await reply.json();
+    return error ? { isError: true, structuredContent: { ok: false, ...error } } : { structuredContent: result };
+  }
+  callServerTool({ name, arguments: args }) { return this.#call(name, args); }
+  async openLink() {}
+}
+`;
+
+async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload = '', { mode = 'local', mermaidBody } = {}) {
   const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-page-'));
-  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  let browser = null;
+  let closed = null;
+  let server = null;
+  let child = null;
+  let exited = null;
+  // Shut down Chrome, HTTP server, and worker in reverse order before deleting the fixture directory.
+  t.after(async () => {
+    try {
+      if (browser && browser.exitCode === null && browser.signalCode === null) {
+        browser.kill();
+        await closed;
+      }
+    } finally {
+      try {
+        if (server) await new Promise((resolve) => server.close(resolve));
+      } finally {
+        try {
+          if (child && child.exitCode === null && child.signalCode === null) {
+            child.stdin.end();
+            await exited;
+          }
+        } finally {
+          await fs.rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        }
+      }
+    }
+  });
   const vault = path.join(fixture, 'vault');
   await fs.mkdir(vault);
   await fs.writeFile(path.join(vault, 'Plan.md'), '# 计划\n\n第一段\n');
@@ -70,12 +131,11 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
     await fs.writeFile(preloadPath, workerPreload);
     nodeOptions.push('--require', preloadPath);
   }
-  const child = spawn(process.execPath, [...nodeOptions, worker], {
+  child = spawn(process.execPath, [...nodeOptions, worker], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_STATE_HOME: home },
   });
-  const exited = once(child, 'exit');
-  t.after(async () => { child.stdin.end(); await exited; });
+  exited = once(child, 'exit');
   const replies = new Map();
   createInterface({ input: child.stdout }).on('line', (line) => {
     const response = JSON.parse(line);
@@ -84,6 +144,7 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
   });
   let next = 0;
   const calls = [];
+  const requests = [];
   let dom = '';
   async function rpc(method, params = {}) {
     const id = ++next;
@@ -96,7 +157,7 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
   }
   const afterCall = await prepare({ vault, rpc });
 
-  const server = http.createServer(async (request, response) => {
+  server = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://x');
     try {
       if (url.pathname === '/rpc') {
@@ -114,8 +175,27 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
         for await (const chunk of request) dom += chunk;
         response.end();
       } else if (url.pathname === '/ui/local-transport.js') {
-        response.setHeader('content-type', 'text/javascript').end(transport + '\n' + pageScript);
-      } else if (['/ui/local-bootstrap.js', '/ui/local-workbench.js', '/ui/local-workbench.html'].includes(url.pathname)) {
+        requests.push(url.pathname);
+        response.setHeader('content-type', 'text/javascript').end(buildLocalTransport(mermaidBody) + '\n' + pageScript);
+      } else if (url.pathname === '/ui/local-transport-prod.js') {
+        requests.push(url.pathname);
+        const file = await fs.readFile(path.join(ui, 'local-transport.js'));
+        response.setHeader('content-type', 'text/javascript').end(file);
+      } else if (url.pathname === '/ui/mock-ext-apps.js') {
+        requests.push(url.pathname);
+        response.setHeader('content-type', 'text/javascript').end(mockExtApps);
+      } else if (url.pathname === '/ui/test-probe.js') {
+        requests.push(url.pathname);
+        response.setHeader('content-type', 'text/javascript').end(pageScript);
+      } else if (url.pathname === '/ui/page.html') {
+        requests.push(url.pathname);
+        let html = await fs.readFile(path.join(ui, 'page.html'), 'utf8');
+        const importMap = '<script type="importmap">{"imports":{"@modelcontextprotocol/ext-apps":"/ui/mock-ext-apps.js"}}</script>\n';
+        html = html.replace('<head>\n', '<head>\n' + importMap);
+        if (pageScript) html = html.replace('</body>', '<script type="module" src="/ui/test-probe.js"></script>\n</body>');
+        response.setHeader('content-type', 'text/html').end(html);
+      } else if (['/ui/local-bootstrap.js', '/ui/local-workbench.js', '/ui/local-workbench.html', '/ui/mermaid-vendor.js'].includes(url.pathname)) {
+        requests.push(url.pathname);
         const file = await fs.readFile(path.join(ui, path.basename(url.pathname)));
         if (url.pathname.endsWith('.html')) {
           response.setHeader('content-security-policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:");
@@ -131,14 +211,13 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
     }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
 
-  const browser = spawn(chrome, [
+  const entryUrl = mode === 'mcp' ? '/ui/page.html' : '/ui/local-workbench.html';
+  browser = spawn(chrome, [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--user-data-dir=' + path.join(fixture, 'chrome'),
-    `http://127.0.0.1:${server.address().port}/ui/local-workbench.html`,
+    `http://127.0.0.1:${server.address().port}${entryUrl}`,
   ], { stdio: 'ignore' });
-  const closed = once(browser, 'exit');
-  t.after(async () => { browser.kill(); await closed; });
+  closed = once(browser, 'exit');
 
   // Wait until the page has asked for the changes, then give it a moment to draw them.
   const deadline = Date.now() + 30000;
@@ -147,11 +226,12 @@ async function openInChrome(t, chrome, prepare, pageScript = '', workerPreload =
   const pill = /<div[^>]*id="change-pill"[^>]*>/.exec(dom)?.[0] ?? '';
   return {
     calls,
+    requests,
     shown: Boolean(pill) && !/class="[^"]*\bhidden\b/.test(pill),
     label: /id="change-pill-label"[^>]*>([^<]*)</.exec(dom)?.[1] ?? '',
-    dom,
-    async waitFor(pattern) {
-      const deadline = Date.now() + 8000;
+    get dom() { return dom; },
+    async waitFor(pattern, timeoutMs = 8000) {
+      const deadline = Date.now() + timeoutMs;
       while (!pattern.test(dom) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
       assert.ok(pattern.test(dom), 'Browser did not report ' + pattern);
     },
@@ -474,7 +554,194 @@ test('Mermaid diagrams fit narrow panes, resize, and fall back to source in ever
   await page.waitFor(/data-mermaid-daily-resize="yes"/);
   await page.waitFor(/data-mermaid-theme="updated"/);
   await page.waitFor(/data-mermaid-narrower="fits"/);
+  assert.ok(page.requests.includes('/ui/mermaid-vendor.js'), 'Mermaid vendor chunk is loaded on demand');
   assert.equal(saveRequests, 0, 'viewing and editing focus do not change the Markdown');
+});
+
+test('notes without Mermaid skip mermaid-vendor and real MCP page.html falls back with live locale updates', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const plainPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\nPlain Markdown without diagrams.\n');
+  }, `
+    const tick = setInterval(() => {
+      if (document.querySelector('#doc .cm-content')?.textContent.includes('Plain Markdown without diagrams.')) {
+        document.body.dataset.plainLoaded = 'yes';
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await plainPage.waitFor(/data-plain-loaded="yes"/);
+  assert.ok(!plainPage.requests.includes('/ui/mermaid-vendor.js'), 'plain notes must not fetch mermaid-vendor.js');
+
+  const diagram = ['```mermaid', 'flowchart LR', 'A[Start] --> B[End]', '```'].join('\n');
+  let saveRequests = 0;
+  const mcpPage = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + diagram + '\n');
+    await rpc('daily_note', { action: 'append', content: diagram, timestamp: false });
+    return (tool, args, reply) => {
+      if (tool === 'save_note_source') saveRequests++;
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: diagram } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    let step = 0;
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (step === 0 && editor?.querySelector('.mermaid-notice')?.textContent.includes('sidebar workbench') &&
+          editor.querySelector('.mermaid-edit')?.textContent === 'Edit source' &&
+          editor.querySelector('.mermaid-preview code')?.textContent.includes('A[Start]')) {
+        document.body.dataset.mcpFallbackEn = 'shown';
+        window.__setHostLocale('zh-CN');
+        step++;
+      } else if (step === 1 && editor?.querySelector('.mermaid-notice')?.textContent.includes('侧栏工作台') &&
+          editor.querySelector('.mermaid-edit')?.textContent === '编辑源码') {
+        document.body.dataset.mcpFallbackZh = 'updated';
+        editor.querySelector('.mermaid-edit').click();
+        step++;
+      } else if (step === 2 && editor?.querySelector('.cm-line.cm-atomic-fenced-code')?.textContent.includes('mermaid')) {
+        document.body.dataset.mcpFallbackEdit = 'source';
+        document.querySelector('#btn-ask').click();
+        step++;
+      } else if (step === 3 && !document.querySelector('#btn-ask-send').disabled) {
+        document.querySelector('#ask-input').value = 'Explain diagram';
+        document.querySelector('#ask-form').requestSubmit();
+        step++;
+      } else if (step === 4 && document.querySelector('#ask-sheet .mermaid-notice')?.textContent.includes('侧栏工作台') &&
+          document.querySelector('#ask-sheet .mermaid-preview code')?.textContent.includes('A[Start]')) {
+        document.body.dataset.mcpFallbackReply = 'shown';
+        document.querySelector('#btn-ask-close').click();
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 5 && document.querySelector('#daily-body .mermaid-notice')?.textContent.includes('侧栏工作台') &&
+          document.querySelector('#daily-body .mermaid-preview code')?.textContent.includes('A[Start]')) {
+        window.__setHostLocale('en');
+        step++;
+      } else if (step === 6 && document.querySelector('#daily-body .mermaid-notice')?.textContent.includes('sidebar workbench')) {
+        document.body.dataset.mcpFallbackDaily = 'updated';
+        clearInterval(tick);
+      }
+    }, 50);
+  `, '', { mode: 'mcp' });
+  await mcpPage.waitFor(/data-mcp-fallback-en="shown"/);
+  await mcpPage.waitFor(/data-mcp-fallback-zh="updated"/);
+  await mcpPage.waitFor(/data-mcp-fallback-edit="source"/);
+  await mcpPage.waitFor(/data-mcp-fallback-reply="shown"/);
+  await mcpPage.waitFor(/data-mcp-fallback-daily="updated"/);
+  assert.ok(!mcpPage.requests.includes('/ui/mermaid-vendor.js'), 'MCP page.html must not fetch mermaid-vendor.js');
+  assert.ok(!mcpPage.requests.includes('/ui/local-workbench.js'), 'MCP page.html must not fetch local-workbench.js');
+  assert.equal(saveRequests, 0, 'MCP fallback must not dirty or save the note');
+});
+
+test('Mermaid loader recovers from incomplete/failed loads, updates alt across decode, and unblocks stalled loader swaps', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const first = ['```mermaid', 'flowchart LR', 'A[One] --> B[Two]', '```'].join('\n');
+  const second = ['```mermaid', 'sequenceDiagram', 'Alice->>Bob: Hi', '```'].join('\n');
+
+  // Same-note dual diagrams: a single transient load failure recovers automatically on bounded retry.
+  const sameNoteRetryPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + first + '\n\n' + second + '\n');
+  }, `
+    const tick = setInterval(() => {
+      const images = [...document.querySelectorAll('#doc .mermaid-preview img')];
+      if (images.length === 2 && images.every((img) => img.naturalWidth > 0)) {
+        document.body.dataset.mermaidSameNoteRetry = 'rendered';
+        clearInterval(tick);
+      }
+    }, 50);
+  `, '', {
+    mermaidBody: `
+      window.__mermaidLoadCalls = (window.__mermaidLoadCalls || 0) + 1;
+      if (window.__mermaidLoadCalls === 1) return Promise.reject(new Error('transient load error'));
+      return ProductionLocalWorkbench.prototype.loadMermaid.call(this);
+    `,
+  });
+  await sameNoteRetryPage.waitFor(/data-mermaid-same-note-retry="rendered"/);
+
+  // Persistent failure across both attempts (incomplete module + reject) shows error, then recovers across all views when a later load succeeds; locale switch during decode updates alt.
+  const retryPage = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + first + '\n');
+    await rpc('daily_note', { action: 'append', content: second, timestamp: false });
+    return (tool, args, reply) => {
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: second } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    const origDecode = HTMLImageElement.prototype.decode;
+    let interceptedDecode = false;
+    HTMLImageElement.prototype.decode = function (...args) {
+      if (!interceptedDecode && this.src?.startsWith('data:image/svg+xml')) {
+        interceptedDecode = true;
+        return new Promise((resolve, reject) => {
+          window.__setHostLocale('zh-CN');
+          setTimeout(() => origDecode.apply(this, args).then(resolve, reject), 30);
+        });
+      }
+      return origDecode.apply(this, args);
+    };
+    let step = 0;
+    const tick = setInterval(() => {
+      if (step === 0 && document.querySelector('#doc .mermaid-error')) {
+        // Calls 1 (incomplete module) & 2 (bounded auto-retry reject) left #doc in loadFailed state; Daily triggers call 3 which succeeds and must auto-retry #doc too.
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 1) {
+        const noteImg = document.querySelector('#doc .mermaid-preview img');
+        const dailyImg = document.querySelector('#daily-body .mermaid-preview img');
+        if (noteImg?.naturalWidth > 0 && dailyImg?.naturalWidth > 0 &&
+            [noteImg, dailyImg].every((img) => img.alt === 'Mermaid 图表')) {
+          document.body.dataset.mermaidRetryBoth = 'rendered';
+          clearInterval(tick);
+        }
+      }
+    }, 50);
+  `, '', {
+    mermaidBody: `
+      window.__mermaidLoadCalls = (window.__mermaidLoadCalls || 0) + 1;
+      if (window.__mermaidLoadCalls === 1) return Promise.resolve({ render: async () => ({ svg: '<svg/>' }) });
+      if (window.__mermaidLoadCalls === 2) return Promise.reject(new Error('transient load error'));
+      return ProductionLocalWorkbench.prototype.loadMermaid.call(this);
+    `,
+  });
+  await retryPage.waitFor(/data-mermaid-retry-both="rendered"/);
+
+  // Stalled loader swap: wait until Loader A has actually entered and is pending, then replace it with working Loader B.
+  const swapPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + first + '\n');
+  }, `
+    let phase = 0;
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (phase === 0 && editor?.querySelector('.mermaid-notice')) {
+        phase = 1;
+        window.NoteEditorBundle.setMermaidLoader(() => {
+          window.__stalledLoaderEntered = true;
+          return new Promise(() => {});
+        });
+      } else if (phase === 1 && window.__stalledLoaderEntered) {
+        phase = 2;
+        window.NoteEditorBundle.setMermaidLoader(() => import('/ui/mermaid-vendor.js').then((m) => m.default));
+      } else if (phase === 2) {
+        const img = editor?.querySelector('.mermaid-preview img');
+        if (img && img.naturalWidth > 0) {
+          document.body.dataset.mermaidSwapUnblocked = 'rendered';
+          clearInterval(tick);
+        }
+      }
+    }, 50);
+  `, '', { mode: 'mcp' });
+  await swapPage.waitFor(/data-mermaid-swap-unblocked="rendered"/);
 });
 
 test('table cells wrap in narrow panes and extra columns scroll within the table', { skip: !chrome && 'no Chrome found' }, async (t) => {
@@ -646,6 +913,57 @@ test('table previews use Obsidian formatting and retain alignment and side inset
   assert.equal(saved, markdown.replace('[[Other\\|Alias]]', '[[Other\\|Alias]] updated'));
 });
 
+test('bold text stays heavier than body text at every weight in notes, tables, and daily notes', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const markdown = [
+    'Plain **bold** text', '', '### Large **bold** heading', '', '#### Small heading', '',
+    '| Key | Value |', '| --- | --- |', '| plain | **cell** |', '',
+  ].join('\n');
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), 'First line\n\n' + markdown);
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+  }, `
+    const stroke = element => parseFloat(getComputedStyle(element).webkitTextStrokeWidth);
+    function outlines(root, selectors) {
+      const elements = selectors.map(selector => root.querySelector(selector));
+      if (elements.some(element => !element)) return null;
+      return ['normal', 'medium', 'semibold'].map(weight => {
+        document.querySelector('#font-weight-group button[data-font-weight="' + weight + '"]').click();
+        return elements.map(stroke);
+      });
+    }
+    // Columns: bold in a paragraph, bold in a table, small heading, large heading, bold in a large heading, plain text.
+    // PingFang has no weight above 600, so medium and semibold body text need an outline on bold.
+    function check(rows) {
+      const [normal, medium, semibold] = rows;
+      return normal.every(width => width === 0) &&
+        medium.slice(0, 3).every(width => width > 0) &&
+        semibold.slice(0, 3).every((width, i) => width > medium[i]) &&
+        [medium, semibold].every(row => row.slice(3).every(width => width === 0));
+    }
+    let opened = false;
+    const tick = setInterval(() => {
+      if (!opened) {
+        const rows = outlines(document, ['#doc .cm-line:not(.cm-atomic-h3) > .cm-atomic-strong', '#doc .cm-atomic-table strong',
+          '#doc .cm-atomic-h4', '#doc .cm-atomic-h3', '#doc .cm-atomic-h3 .cm-atomic-strong', '#doc .cm-content']);
+        if (!rows) return;
+        document.body.dataset.boldNote = check(rows) ? 'ok' : JSON.stringify(rows);
+        opened = true;
+        document.querySelector('[data-tab="daily"]').click();
+      } else {
+        const rows = outlines(document, ['#daily-body p strong', '#daily-body td strong',
+          '#daily-body h4', '#daily-body h3', '#daily-body h3 strong', '#daily-body p']);
+        if (!rows) return;
+        document.body.dataset.boldDaily = check(rows) ? 'ok' : JSON.stringify(rows);
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-bold-note="/);
+  await page.waitFor(/data-bold-daily="/);
+  assert.equal(/data-bold-note="([^"]*)"/.exec(page.dom)[1], 'ok');
+  assert.equal(/data-bold-daily="([^"]*)"/.exec(page.dom)[1], 'ok');
+});
+
 test('open notes refresh table cells and local images after an agent edit', { skip: !chrome && 'no Chrome found' }, async (t) => {
   let edit;
   const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
@@ -784,4 +1102,841 @@ test('changes that cannot be marked are announced, not silently marked as seen',
   assert.equal(page.shown, true, 'the change pill is visible');
   assert.match(page.label, /Helper.*can’t be marked/);
   assert.ok(!page.calls.includes('mark_changes_seen'), page.calls.join(','));
+});
+
+test('body LaTeX renders in editor, daily note, partner reply, and MCP page with click-to-edit and currency guards', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const markdown = [
+    'Inline $x_1 + x_2 = \\frac{a * b}{2}$ and $a == b == c$ and escaped \\$5 to \\$10 and price $5 to $10 and `$not_math$` and broken $\\frac{1}{$.',
+    '',
+    '$$',
+    '\\sum_{i=1}^{n} x_i^2 = \\int_0^1 f(t)\\,dt',
+    '$$',
+    '',
+    '> $$\\alpha + \\beta = \\gamma$$',
+  ].join('\n');
+  let saveRequests = 0;
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + markdown + '\n');
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+    return (tool, args, reply) => {
+      if (tool === 'save_note_source') saveRequests++;
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: markdown } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    function hasBodyMath(root) {
+      if (!root) return false;
+      const maths = [...root.querySelectorAll('math')];
+      const hasFrac = Boolean(root.querySelector('math mfrac'));
+      const hasBlock = Boolean(root.querySelector('math[display="block"]'));
+      const hasError = root.querySelector('.md-math-error')?.textContent.includes('\\\\frac{1}{');
+      const hasInlineCode = [...root.querySelectorAll('code, .cm-atomic-inline-code')].some((el) => el.textContent === '$not_math$');
+      const text = root.textContent || '';
+      const keepsCurrency = text.includes('$5 to $10') && !root.querySelector('.cm-atomic-highlight, mark');
+      return maths.length >= 4 && hasFrac && hasBlock && hasError && hasInlineCode && keepsCurrency;
+    }
+    let step = 0;
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (step === 0 && hasBodyMath(editor) && !editor.querySelector('.cm-atomic-em')) {
+        document.body.dataset.latexNote = 'rendered';
+        editor.querySelector('.cm-math-inline').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+        step++;
+      } else if (step === 1 && editor?.querySelector('.cm-math-inline-source')?.textContent.includes('x_1 + x_2')) {
+        document.body.dataset.latexInlineEdit = 'source';
+        editor.querySelector('.cm-math-block').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+        step++;
+      } else if (step === 2 && editor?.querySelector('.cm-math-block-source') && editor.querySelector('.cm-math-live-preview math[display="block"]')) {
+        document.body.dataset.latexBlockEdit = 'live-preview';
+        editor.querySelector('.cm-content').blur();
+        step++;
+      } else if (step === 3 && editor && !editor.querySelector('.cm-math-block-source') && editor.querySelectorAll('.cm-math-block math[display="block"]').length === 2) {
+        document.body.dataset.latexBlur = 'rendered';
+        document.querySelector('#btn-ask').click();
+        step++;
+      } else if (step === 4 && !document.querySelector('#btn-ask-send').disabled) {
+        document.querySelector('#ask-input').value = 'Show math';
+        document.querySelector('#ask-form').requestSubmit();
+        step++;
+      } else if (step === 5 && hasBodyMath(document.querySelector('#ask-sheet'))) {
+        document.body.dataset.latexReply = 'rendered';
+        document.querySelector('#btn-ask-close').click();
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 6 && hasBodyMath(document.querySelector('#daily-body'))) {
+        document.body.dataset.latexDaily = 'rendered';
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-latex-note="rendered"/);
+  await page.waitFor(/data-latex-inline-edit="source"/);
+  await page.waitFor(/data-latex-block-edit="live-preview"/);
+  await page.waitFor(/data-latex-blur="rendered"/);
+  await page.waitFor(/data-latex-reply="rendered"/);
+  await page.waitFor(/data-latex-daily="rendered"/);
+  assert.equal(saveRequests, 0, 'viewing and focusing LaTeX must not dirty or save the note');
+
+  // Also verify single-file MCP page.html renders body LaTeX cleanly with zero external scripts.
+  const mcpPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + markdown + '\n');
+  }, `
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (editor?.querySelector('math mfrac') && editor.querySelector('math[display="block"]') && editor.querySelector('.md-math-error')) {
+        document.body.dataset.mcpLatex = 'rendered';
+        clearInterval(tick);
+      }
+    }, 50);
+  `, '', { mode: 'mcp' });
+  await mcpPage.waitFor(/data-mcp-latex="rendered"/);
+  assert.ok(!mcpPage.requests.includes('/ui/mermaid-vendor.js'));
+});
+
+test('table LaTeX renders escaped pipes, matrices, and display formulas and round-trips through editing', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const markdown = [
+    '| Formula | Pipe & Matrix | Display |',
+    '| :-- | :--: | --: |',
+    '| $x_1 + x_2 = \\sqrt{y}$ | $P(A\\|B) = \\frac{P(A \\cap B)}{P(B)}$ and $\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$ | $$E = mc^2$$ |',
+    '',
+  ].join('\n');
+  let saved;
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    const note = path.join(vault, 'Plan.md');
+    await fs.writeFile(note, markdown);
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+    return async (tool, _args, reply) => {
+      if (tool === 'save_note_source' && !reply.error) saved = await fs.readFile(note, 'utf8');
+    };
+  }, `
+    function matchesTableMath(table) {
+      if (!table) return false;
+      const cells = [...table.querySelectorAll('tbody td')].map((td) => td.querySelector('.cm-atomic-table-rendered') ?? td);
+      if (cells.length !== 3) return false;
+      const hasSqrt = Boolean(cells[0].querySelector('math msqrt'));
+      const hasFracAndMatrix = Boolean(cells[1].querySelector('math mfrac') && cells[1].querySelector('math mtable'));
+      // Table pipe escape \\| must render as single | rather than double-bar norm (‖).
+      const singlePipe = [...cells[1].querySelectorAll('math mi, math mo')].some((el) => el.textContent.trim() === '|') &&
+        ![...cells[1].querySelectorAll('math mi, math mo')].some((el) => el.textContent.includes('‖'));
+      const hasDisplay = Boolean(cells[2].querySelector('math[display="block"]'));
+      return hasSqrt && hasFracAndMatrix && singlePipe && hasDisplay;
+    }
+    let step = 0;
+    const tick = setInterval(() => {
+      const table = document.querySelector('#doc .cm-atomic-table table');
+      if (step === 0 && matchesTableMath(table)) {
+        const source = table.querySelector('tbody td .cm-atomic-table-cell-source');
+        source.focus();
+        // Inside focused cell, LaTeX underscores must stay intact inside .cm-atomic-table-math (no hidden em marks).
+        const intactSource = Boolean(source.querySelector('.cm-atomic-table-math')) && !source.querySelector('.cm-atomic-em-wrap');
+        if (!intactSource) return;
+        source.textContent += ' + z';
+        source.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        source.blur();
+        document.body.dataset.tableLatexLive = 'edited';
+        step++;
+      } else if (step === 1 && document.querySelector('#save-state')?.textContent === 'Saved') {
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 2 && matchesTableMath(document.querySelector('#daily-body table'))) {
+        document.body.dataset.tableLatexDaily = 'rendered';
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-table-latex-live="edited"/);
+  await page.waitFor(/data-table-latex-daily="rendered"/);
+  assert.equal(saved, markdown.replace('$x_1 + x_2 = \\sqrt{y}$', '$x_1 + x_2 = \\sqrt{y}$ + z'));
+});
+
+test('LaTeX edge cases: nested containers, callout math, highlight math, header escapes, >25KB fallback, narrow overflow, and Backspace', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const oversized = '$$\n' + 'x+'.repeat(13000) + '1\n$$';
+  const longInline = '$\\text{VeryLongUnbreakableInlineFormulaIdentifierForNarrowPaneScrollVerification0123456789} = \\frac{1}{2}$';
+  const markdown = [
+    '> > $$',
+    '> > a + b',
+    '> > $$',
+    '',
+    '10. $$',
+    '    c + d',
+    '    $$',
+    '',
+    '- $$',
+    '',
+    'outside',
+    '',
+    '$$',
+    '',
+    '> [!note]',
+    '> $$',
+    '> p + q',
+    '> $$',
+    '',
+    '==before $u==v$ after==',
+    '',
+    '| A\\\\| B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '',
+    longInline,
+    '',
+    'Before $a [[Thing]]+b$ end',
+    '',
+    oversized,
+    '',
+    '| SetextNotTable |',
+    '-',
+    'ordinary text',
+    '',
+    'ListNotTable | B',
+    '- | -',
+    '1 | 2',
+  ].join('\n');
+
+  // Also test upstream 65,536 autocompleted-cell cutoff in mdParser table rule (200 cols * 329 short rows = 65,471 <= 65,536; row 330 stops).
+  const wideShortTable = [
+    '| ' + Array.from({ length: 200 }, (_, i) => 'C' + i).join(' | ') + ' |',
+    '| ' + Array(200).fill('---').join(' | ') + ' |',
+    ...Array(340).fill('x'),
+  ].join('\n');
+
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\n' + markdown + '\n');
+    await rpc('daily_note', { action: 'append', content: markdown + '\n\n' + wideShortTable, timestamp: false });
+    return (tool, args, reply) => {
+      const mock = {
+        list_chat_companions: { canRead: true, companions: [{ id: 'bot-1', name: 'Helper' }] },
+        ask_companion: { sentAt: Date.now(), sentText: args.question },
+        companion_reply: { state: 'replied', reply: { text: longInline } },
+      }[tool];
+      if (mock) {
+        delete reply.error;
+        reply.result = { ok: true, ...mock };
+      }
+    };
+  }, `
+    document.body.style.width = '240px';
+    function hasEdgeCases(root, isEditor) {
+      if (!root) return false;
+      const blocks = [...root.querySelectorAll('math[display="block"]')];
+      const hasOutsideNotInMath = [...root.querySelectorAll(isEditor ? '.cm-line' : 'p')].some((el) => el.textContent.trim() === 'outside');
+      const hasTable = [...root.querySelectorAll('table')].some((tbl) => tbl.querySelectorAll('thead th').length === 2);
+      const hasOversizedErr = Boolean(root.querySelector('.md-math-error'));
+      const highlightMath = isEditor
+        ? Boolean(root.querySelector('.cm-atomic-highlight') && [...root.querySelectorAll('math')].some((m) => m.textContent.includes('u') && m.textContent.includes('v')))
+        : Boolean(root.querySelector('mark math'));
+      return blocks.length >= 3 && hasOutsideNotInMath && hasTable && hasOversizedErr && highlightMath;
+    }
+    let step = 0;
+    const tick = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-editor');
+      if (step === 0 && hasEdgeCases(editor, true)) {
+        document.body.dataset.edgeEditor = 'ok';
+        // Open the inline math containing [[Thing]], place caret right after ]], and press Backspace:
+        // wikiLinks keymap must NOT hijack Backspace inside math.
+        const mathSpan = [...editor.querySelectorAll('.cm-math-inline')].find((el) => el.textContent.includes('Thing'));
+        if (!mathSpan) return;
+        mathSpan.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+        step++;
+      } else if (step === 1 && editor?.querySelector('.cm-math-inline-source')?.textContent.includes('[[Thing]]')) {
+        const src = editor.querySelector('.cm-math-inline-source');
+        const walker = document.createTreeWalker(src, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node && !node.data.includes('[[Thing]]')) node = walker.nextNode();
+        if (node) {
+          const offset = node.data.indexOf('[[Thing]]') + '[[Thing]]'.length;
+          window.getSelection().collapse(node, offset);
+          document.dispatchEvent(new Event('selectionchange'));
+          step++;
+        }
+      } else if (step === 2) {
+        editor.querySelector('.cm-content').dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+        const srcText = editor.querySelector('.cm-math-inline-source')?.textContent ?? '';
+        document.body.dataset.edgeBackspace = srcText.includes('$a [[Thing]+b$') ? 'not-hijacked' : ('unexpected:' + srcText);
+        document.querySelector('#btn-ask').click();
+        step++;
+      } else if (step === 3 && !document.querySelector('#btn-ask-send').disabled) {
+        document.querySelector('#ask-input').value = 'Long inline';
+        document.querySelector('#ask-form').requestSubmit();
+        step++;
+      } else if (step === 4 && document.querySelector('#ask-sheet .md math')) {
+        const replyBody = document.querySelector('#ask-sheet .md');
+        const fitsReply = replyBody && replyBody.scrollWidth <= replyBody.clientWidth + 2;
+        document.body.dataset.edgeReplyWidth = fitsReply ? 'fits' : ('overflow:' + replyBody?.scrollWidth + '>' + replyBody?.clientWidth);
+        document.querySelector('#btn-ask-close').click();
+        document.querySelector('[data-tab="daily"]').click();
+        step++;
+      } else if (step === 5 && hasEdgeCases(document.querySelector('#daily-body'), false)) {
+        const daily = document.querySelector('#daily-body');
+        const fitsDaily = daily.scrollWidth <= daily.clientWidth + 2;
+        const setextPreserved = [...daily.querySelectorAll('h2')].some((h) => h.textContent.includes('| SetextNotTable |')) &&
+          [...daily.querySelectorAll('p')].some((p) => p.textContent.trim() === 'ordinary text');
+        const listPreserved = [...daily.querySelectorAll('p')].some((p) => p.textContent.trim() === 'ListNotTable | B') &&
+          [...daily.querySelectorAll('ul li')].some((li) => li.textContent.includes('| -'));
+        const tables = [...daily.querySelectorAll('table')];
+        const wideTable = tables.find((tbl) => tbl.querySelectorAll('thead th').length === 200);
+        const cappedRows = wideTable?.querySelectorAll('tbody tr').length === 329;
+        document.body.dataset.edgeDaily = (fitsDaily && setextPreserved && listPreserved && cappedRows)
+          ? 'fits'
+          : ('fail:' + JSON.stringify({ fitsDaily, setextPreserved, listPreserved, rows: wideTable?.querySelectorAll('tbody tr').length }));
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-edge-editor="ok"/);
+  await page.waitFor(/data-edge-backspace="not-hijacked"/);
+  await page.waitFor(/data-edge-reply-width="fits"/);
+  await page.waitFor(/data-edge-daily="fits"/);
+});
+
+test('three-way heading parity across page preview, live editor, and backend scanner with safe HTML blocks', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const { extractNoteMetadata } = require('../obsidian-vault/node/lib/markdown.cjs');
+  const tail = '# B\nkeep\n\n$$\ny\n$$\n# C\n';
+  const cases = [
+    { name: 'Case0_lazyPara', src: '# A\n- item\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case1_u3000Math', src: '# A\n\u3000$$\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case2_emptyOrdInPara', src: '# A\n- item\n  1.\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case3_crossQuoteSetext', src: '# A\n- > item\n  =====\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case4_linkRefSetext', src: '# A\n- [id]: url\n  =====\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case5_topMathInterrupt', src: '# A\n- item\n$$\n\nx\n$$\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case6_htmlDivBlock', src: '# A\n- item\n<div>\n\n  $$\n  x\n\n' + tail, expected: ['A', 'C'] },
+    { name: 'Case7_htmlScriptSafe', src: '# A\n<script>window.__xss=1</script>\n# B\n', expected: ['A', 'B'] },
+    { name: 'Case8_htmlDivMath', src: '# A\n<div>\n$$\n</div>\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case9_htmlCommentMath', src: '# A\n<!--\n$$\n-->\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case10_linkRefInvalid', src: '# A\n- [id]:\ncontinued with words\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case11_linkRefMultiTitle', src: '# A\n- [id]: url "multi\n  line"\n  =====\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case12_zero01Para', src: '# A\n- item\n01. more\n\n   $$\n   x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case13_zero001Paren', src: '# A\n- item\n001) more\n\n    $$\n    x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case14_plain1_2sp', src: '# A\n- item\n1. more\n\n  $$\n  x\n\n' + tail, expected: ['A', 'C'] },
+    { name: 'Case15_plain1_3sp', src: '# A\n- item\n1. more\n\n   $$\n   x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case16_refSameLineTitle', src: '# A\n[id]: /note "draft\n# B\nkeep"\n# C\n', expected: ['A', 'B', 'C'] },
+    { name: 'Case17_refMultiLabel', src: '# A\n[draft\n# B\nkeep]: /note\n# C\n', expected: ['A', 'B', 'C'] },
+    { name: 'Case18_refNextLineTitle', src: '# A\n[id]: /note\n"draft\n# B\nkeep"\n# C\n', expected: ['A', 'B', 'C'] },
+    { name: 'Case19_htmlSourceAfterPara', src: '# A\np\n<source>\n$$\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case20_htmlSearchAfterPara', src: '# A\np\n<search>\n$$\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case21_divNbsp', src: '# A\np\n<div\u00a0class=x>\n$$\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case22_sourceNbsp', src: '# A\np\n<source\u00a0src=x>\n$$\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case23_searchNbsp', src: '# A\np\n<search\u00a0id=x>\n$$\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case24_refTitleTable', src: '# A\n- [id]: /u "title\n  A | B\n  ---|---\n  end"\n  =====\ncontinued\n\n  $$\n' + tail, expected: ['A', 'C'], expectPreviewH1: ['A', 'A | B\n---|---\nend"', 'C'], expectEditorH1: ['A', 'A | B', '---|---', 'end"', '', 'C'], expectTables: 0 },
+    { name: 'Case25_refTitlePipeNotTable', src: '# A\n- [id]: /u "title\n  A | B\n  not-sep\n  end"\n  =====\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'] },
+    { name: 'Case26_ordQuoteMath', src: '# A\n10. > $$\n    > x_q + 1\n    > $$\n\n$$\nz\n$$\n', expected: ['A'], expectBlocks: ['xq+1', 'z'] },
+    { name: 'Case27_nestedBulletQuoteMath', src: '# A\n- outer\n  - > $$\n    > y_q + 2\n    > $$\n\n$$\nz\n$$\n', expected: ['A'], expectBlocks: ['yq+2', 'z'] },
+    { name: 'Case28_atxPipeNbsp', src: '# A\n# B |\u00a0\n--- | ---\nkeep\n# C\n', expected: ['A', 'B |', 'C'] },
+    { name: 'Case29_atxPipeBudget', src: '# A\n# B | budget\n--- | ---\nkeep\n# C\n', expected: ['A', 'B | budget', 'C'] },
+    { name: 'Case30_fenceInfoPipe', src: '# A\n~~~a|b\n---|---\n# B\nkeep\n~~~\n# C\n', expected: ['A', 'C'] },
+    { name: 'Case31_listShortRowLazy', src: '# A\n- A | B\n  --- | ---\n  row\ncontinued\n\n  $$\n  x\n\n' + tail, expected: ['A', 'B', 'C'], expectTableRows: 2 },
+    { name: 'Case32_indentedOrd1', src: '# A\n 10. > $$\n     > x\n     > $$\n', expected: ['A'], expectBlocks: ['x'] },
+    { name: 'Case33_indentedOrd2', src: '# A\n  10. > $$\n      > x\n      > $$\n', expected: ['A'], expectBlocks: ['x'] },
+    { name: 'Case34_indentedOrd3', src: '# A\n   10. > $$\n       > x\n       > $$\n', expected: ['A'], expectBlocks: ['x'] },
+    { name: 'Case35_tableExitStar', src: '# A\n- A | B\n  ---|---\n  row\n*\n\n  $$\n  x\n\n' + tail, expected: ['A', 'C'], expectTables: 1 },
+    { name: 'Case36_tableExitPlus', src: '# A\n- A | B\n  ---|---\n  row\n+\n\n  $$\n  x\n\n' + tail, expected: ['A', 'C'], expectTables: 1 },
+    { name: 'Case37_mathMultiPipeTable', src: '# A\n$$a|b\n---|---\n# B\nkeep\n$$\n# C\n', expected: ['A', 'C'], expectTables: 0, expectBlockCount: 1 },
+    { name: 'Case38_mathSinglePipeTable', src: '# A\n$$a|b$$\n---|---\n# B\n', expected: ['A', 'B'], expectTables: 0, expectBlocks: ['a|b'] },
+    { name: 'Case39_mathUnclosedPipeTable', src: '# A\n$$a|b\n---|---\n1 | 2\n\n# B\n', expected: ['A', 'B'], expectTables: 1, expectBlockCount: 0 },
+    { name: 'Case40_type7HtmlPipeTable', src: '# A\n<widget title="a|b">\n---|---\n# B\nkeep\n\n# C\n', expected: ['A', 'C'], expectTables: 0, expectBlockCount: 0 },
+    { name: 'Case41_plainPipeTable', src: '# A\nA | B\n---|---\n1 | 2\n\n# B\n', expected: ['A', 'B'], expectTables: 1, expectBlockCount: 0 },
+    { name: 'Case42_introType7Pipe', src: '# A\nintro\n<widget title="a|b">\n---|---\n# B\nkeep\n\n# C\n', expected: ['A', 'C'], expectTables: 0 },
+    { name: 'Case43_introType7NoPipe', src: '# A\nintro\n<widget title="ab">\n---|---\n# B\nkeep\n\n# C\n', expected: ['A', 'B', 'C'], expectTables: 0 },
+    { name: 'Case44_quoteTableOrd2', src: '# A\n> A | B\n> ---|---\n> row\n2. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'C'], expectTables: 1, expectTableRows: 2 },
+    { name: 'Case45_quoteTablePlain', src: '# A\n> A | B\n> ---|---\n> row\ncontinued\n\n   $$\n   x\n\n' + tail, expected: ['A', 'C'], expectTables: 1, expectTableRows: 2 },
+    { name: 'Case46_quoteTableOrd1', src: '# A\n> A | B\n> ---|---\n> row\n1. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'B', 'C'], expectTables: 1, expectTableRows: 1 },
+    { name: 'Case47_setextOverTable', src: 'A | B\n---|---\nr | s\n===\nafter\n', expected: ['A | B\n---|---\nr | s'], expectEditorH1: ['A | B', '---|---', 'r | s', ''], expectTables: 0, expectParagraphText: 'after' },
+    { name: 'Case48_quoteParaOrd2', src: '# A\n> para\n2. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'C'] },
+    { name: 'Case49_quoteTableLoneMathOrd2', src: '# A\n> A | B\n> ---|---\n> row\n> $$\n2. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'C'], expectTables: 1, expectTableRows: 3 },
+    { name: 'Case50_quoteClosedMathOrd2', src: '# A\n> $$\n> z\n> $$\n2. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'B', 'C'], expectBlockCount: 2 },
+    { name: 'Case51_setextH1BetweenAC', src: '# A\nA | B\n---|---\nr | s\n===\nkeep\n# C\n', expected: ['A', 'A | B\n---|---\nr | s', 'C'], expectEditorH1: ['A', 'A | B', '---|---', 'r | s', '', 'C'], expectTables: 0, expectParagraphText: 'keep' },
+    { name: 'Case52_quoteEscapedMathOrd2', src: '# A\n> $$x\\$$\n2. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'C'] },
+    { name: 'Case53_quoteHtmlCommentMathOrd2', src: '# A\n> <!--\n> $$\n> -->\n> para\n> $$\n2. item\n\n   $$\n   x\n\n' + tail, expected: ['A', 'C'] },
+    { name: 'Case54_singleColSetextH2', src: '## A\n| Title |\n---\nkeep\n## C\n', expected: ['A', '| Title |', 'C'], expectPreviewH1: [], expectEditorH1: [], expectPreviewH2: ['A', '| Title |', 'C'], expectEditorH2: ['A', '| Title |', '', 'C'], expectTables: 0, expectParagraphText: 'keep' },
+    { name: 'Case55_singleColPipeTable', src: '## A\n| Title |\n|---|\nkeep\n## C\n', expected: ['A', 'C'], expectPreviewH1: [], expectEditorH1: [], expectPreviewH2: ['A', 'C'], expectEditorH2: ['A', 'C'], expectTables: 1, expectTableRows: 1 },
+    { name: 'Case56_listIndent1Math', src: '# A\n- item\n $$\n# B\nkeep\n$$\n# C\n', expected: ['A', 'C'], expectBlockCount: 1 },
+    { name: 'Case57_selfClosingWidgetMath', src: '# A\n<widget/>\n$$\n\n# B\nkeep\n$$\n# C\n', expected: ['A', 'C'], expectBlockCount: 1 },
+    { name: 'Case58_tableIndent4RowOrd2', src: '# A\na|b\n---|---\n    row\n2. item\n\n   $$\n# B\nkeep\n$$\n# C\n', expected: ['A', 'C'], expectTables: 1, expectBlockCount: 1 },
+    { name: 'Case59_tableCurrencyWikilinkTag', src: '# A\n| a | b | c |\n|---|---|---|\n| $5 | [[Real]] #todo | US$ |\n', expected: ['A'], expectTables: 1, expectBlockCount: 0 },
+  ];
+
+  for (const c of cases) {
+    assert.deepEqual(extractNoteMetadata(c.src).headings.map((h) => h.text), c.expected, 'backend:' + c.name);
+  }
+
+  let dailyIndex = 0;
+  const page = await openInChrome(t, chrome, async ({ vault }) => {
+    for (const c of cases) {
+      await fs.writeFile(path.join(vault, c.name + '.md'), c.src);
+    }
+    return (tool, args, reply) => {
+      if (tool === 'open_note_editor' && reply.result?.note?.path) {
+        reply.result.note.title = reply.result.note.path.replace(/\.md$/, '');
+      }
+      if (tool === 'daily_note' && args.action === 'read') {
+        const cur = cases[Math.min(dailyIndex, cases.length - 1)];
+        delete reply.error;
+        reply.result = {
+          ok: true,
+          exists: true,
+          title: 'Daily-' + cur.name,
+          date: 'Daily-' + cur.name,
+          path: 'Daily/2026-12-11.md',
+          content: cur.src,
+        };
+        dailyIndex++;
+      }
+    };
+  }, `
+    const cases = ${JSON.stringify(cases)};
+    const results = [];
+    let idx = 0;
+    let phase = 'open-editor';
+    let lastDailyTitle = '';
+    const tick = setInterval(() => {
+      if (idx >= cases.length) {
+        const failed = results.filter((r) => !r.ok);
+        document.body.dataset.threeWayParity = failed.length === 0 ? 'ok' : ('fail:' + JSON.stringify(failed));
+        clearInterval(tick);
+        return;
+      }
+      const c = cases[idx];
+      if (phase === 'open-editor') {
+        document.querySelector('[data-tab="browse"]')?.click();
+        document.querySelector('#btn-back')?.click();
+        const btn = [...document.querySelectorAll('.tree-row')].find((el) => el.textContent.trim() === c.name);
+        if (!btn) return;
+        btn.click();
+        phase = 'read-editor';
+      } else if (phase === 'read-editor') {
+        const title = document.querySelector('#prev-title')?.textContent?.trim();
+        const editor = document.querySelector('#doc .cm-editor');
+        if (title !== c.name || !editor) return;
+        const editorH1 = [...editor.querySelectorAll('.cm-line.cm-atomic-h1')]
+          .map((el) => el.textContent.replace(/^#\\s*/, '').trim());
+        const editorH2 = [...editor.querySelectorAll('.cm-line.cm-atomic-h2')]
+          .map((el) => el.textContent.replace(/^##\\s*/, '').trim());
+        const editorBlocks = [...editor.querySelectorAll('math[display="block"]')].map((m) => m.textContent.replace(/\\s+/g, ''));
+        const editorMathBlocks = editor.querySelectorAll('.md-math-block').length;
+        const editorTables = editor.querySelectorAll('table').length;
+        const editorLines = [...editor.querySelectorAll('.cm-line')].map((el) => el.textContent.trim());
+        results.push({ name: c.name, expected: c.expected, editorH1, editorH2, editorBlocks, editorMathBlocks, editorTables, editorLines });
+        document.querySelector('[data-tab="daily"]')?.click();
+        phase = 'read-daily';
+      } else if (phase === 'read-daily') {
+        const daily = document.querySelector('#daily-body');
+        const dailyTitle = document.querySelector('#daily-title')?.textContent?.trim() ?? '';
+        if (!daily || dailyTitle !== ('Daily-' + c.name) || !daily.querySelector('h1, h2')) return;
+        const previewH1 = [...daily.querySelectorAll('h1')].map((h) => h.innerText.trim());
+        const previewH2 = [...daily.querySelectorAll('h2')].map((h) => h.innerText.trim());
+        const previewBlocks = [...daily.querySelectorAll('math[display="block"]')].map((m) => m.textContent.replace(/\\s+/g, ''));
+        const previewMathBlocks = daily.querySelectorAll('.md-math-block').length;
+        const previewTables = daily.querySelectorAll('table').length;
+        const rawHtmlLeak = Boolean(daily.querySelector('div:not(.md-math-block):not(.md-table-wrap), script, source, search, widget')) || Boolean(window.__xss);
+        const htmlTextKept = c.name === 'Case6_htmlDivBlock'
+          ? daily.textContent.includes('<div>')
+          : c.name === 'Case7_htmlScriptSafe'
+            ? daily.textContent.includes('<script>window.__xss=1</script>')
+            : c.name === 'Case19_htmlSourceAfterPara'
+              ? daily.textContent.includes('<source>')
+              : c.name === 'Case20_htmlSearchAfterPara'
+                ? daily.textContent.includes('<search>')
+                : c.name === 'Case40_type7HtmlPipeTable' || c.name === 'Case42_introType7Pipe'
+                  ? daily.textContent.includes('<widget title="a|b">')
+                  : true;
+        const cur = results[idx];
+        const expectedPreviewH1 = c.expectPreviewH1 ?? c.expected;
+        const expectedEditorH1 = c.expectEditorH1 ?? c.expected;
+        const blocksOk = (!c.expectBlocks || (
+          JSON.stringify(cur.editorBlocks) === JSON.stringify(c.expectBlocks) &&
+          JSON.stringify(previewBlocks) === JSON.stringify(c.expectBlocks)
+        )) && (c.expectBlockCount === undefined || (
+          cur.editorMathBlocks === c.expectBlockCount &&
+          previewMathBlocks === c.expectBlockCount
+        ));
+        const tablesOk = c.expectTables === undefined || (
+          cur.editorTables === c.expectTables &&
+          previewTables === c.expectTables
+        );
+        const tableRowsOk = !c.expectTableRows || daily.querySelectorAll('table tbody tr').length === c.expectTableRows;
+        const paraOk = !c.expectParagraphText || (
+          [...daily.querySelectorAll('p')].some((p) => p.textContent.trim() === c.expectParagraphText) &&
+          cur.editorLines.includes(c.expectParagraphText)
+        );
+        const h2Ok = (!c.expectPreviewH2 || JSON.stringify(previewH2) === JSON.stringify(c.expectPreviewH2)) &&
+          (!c.expectEditorH2 || JSON.stringify(cur.editorH2) === JSON.stringify(c.expectEditorH2));
+        cur.previewH1 = previewH1;
+        cur.previewH2 = previewH2;
+        cur.previewBlocks = previewBlocks;
+        cur.previewTables = previewTables;
+        cur.rawHtmlLeak = rawHtmlLeak;
+        cur.htmlTextKept = htmlTextKept;
+        cur.ok = JSON.stringify(previewH1) === JSON.stringify(expectedPreviewH1) &&
+          JSON.stringify(cur.editorH1) === JSON.stringify(expectedEditorH1) &&
+          h2Ok && !rawHtmlLeak && htmlTextKept && blocksOk && tablesOk && tableRowsOk && paraOk;
+        idx++;
+        phase = 'open-editor';
+      }
+    }, 25);
+  `);
+  try {
+    await page.waitFor(/data-three-way-parity="ok"/, 20000);
+  } catch (err) {
+    throw new Error(err.message + ' | body=' + (/<body[^>]*>/.exec(page.dom)?.[0] ?? 'none'));
+  }
+
+  // P1 regression: incremental edit inserting a closing `$$` at EOF must invalidate previously
+  // parsed blocks so the live editor immediately collapses the newly closed MathBlock.
+  const incInitial = '# A\n$$\n\n# B\n' + 'long ordinary paragraph '.repeat(13) + '\n\n# C\nend\n';
+  const incPage = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), incInitial);
+    return () => {};
+  }, `
+    let phase = 'edit';
+    const tick = setInterval(() => {
+      const cm = document.querySelector('#doc .cm-editor');
+      const content = cm?.querySelector('.cm-content');
+      if (!cm || !content) return;
+      if (phase === 'edit') {
+        const h1Before = [...cm.querySelectorAll('.cm-line.cm-atomic-h1')].map((el) => el.textContent.replace(/^#\\s*/, '').trim());
+        const mathBefore = cm.querySelectorAll('.md-math-block').length;
+        if (JSON.stringify(h1Before) !== JSON.stringify(['A', 'B', 'C']) || mathBefore !== 0) return;
+        const lines = cm.querySelectorAll('.cm-line');
+        const lastLine = lines[lines.length - 1];
+        if (!lastLine) return;
+        content.focus();
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(lastLine);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand('insertText', false, '$$\\n');
+        phase = 'verify';
+      } else if (phase === 'verify') {
+        const h1After = [...cm.querySelectorAll('.cm-line.cm-atomic-h1')].map((el) => el.textContent.replace(/^#\\s*/, '').trim());
+        const mathAfter = cm.querySelectorAll('.md-math-block').length;
+        if (JSON.stringify(h1After) === JSON.stringify(['A']) && mathAfter === 1) {
+          document.body.dataset.incrementalMath = 'ok';
+          clearInterval(tick);
+        }
+      }
+    }, 30);
+  `);
+  await incPage.waitFor(/data-incremental-math="ok"/, 15000);
+
+  // P0 + P1 + P2 real Chrome Daily regression: standalone CR task toggle toggles the exact clicked
+  // line without corrupting CR endings, bare URLs keep query/fragment, brackets render inner math/em,
+  // and table overflow preserves trailing prose.
+  const wideRow = (x) => Array(257).fill(x).join('|');
+  const dailyDoc = [
+    '# A\nfirst\r# B\nkeep\n# C\n- [ ] first\n- [ ] second',
+    'https://example.org?ticket=42 and https://example.org#current',
+    '[sum $x$ or *y*]',
+    wideRow('field') + '\n' + wideRow('---') + '\n' + 'item\n'.repeat(256) + 'final recorded total',
+    '# Next',
+  ].join('\n\n') + '\n';
+  let dailyFilePath = '';
+  const crDailyPage = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    const res = await rpc('daily_note', { action: 'read' });
+    dailyFilePath = path.join(vault, res.path);
+    await fs.mkdir(path.dirname(dailyFilePath), { recursive: true });
+    await fs.writeFile(dailyFilePath, dailyDoc);
+    return () => {};
+  }, `
+    let phase = 'open-daily';
+    const tick = setInterval(() => {
+      if (phase === 'open-daily') {
+        document.querySelector('[data-tab="daily"]')?.click();
+        phase = 'click-task';
+      } else if (phase === 'click-task') {
+        const body = document.querySelector('#daily-body');
+        const boxes = body?.querySelectorAll('input.md-check');
+        if (!boxes || boxes.length < 2) return;
+        const links = [...body.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+        const hasUrls = links.includes('https://example.org?ticket=42') && links.includes('https://example.org#current');
+        const hasBracketMath = Boolean(body.querySelector('math') && body.querySelector('em')?.textContent === 'y');
+        const hasOverflowText = body.textContent.includes('final recorded total') && [...body.querySelectorAll('h1')].some((h) => h.textContent.trim() === 'Next');
+        if (!hasUrls || !hasBracketMath || !hasOverflowText) {
+          document.body.dataset.crDaily = 'fail:' + JSON.stringify({ links, hasBracketMath, hasOverflowText });
+          clearInterval(tick);
+          return;
+        }
+        boxes[0].click();
+        phase = 'wait-checked';
+      } else if (phase === 'wait-checked') {
+        const boxes = document.querySelectorAll('#daily-body input.md-check');
+        if (boxes.length >= 2 && boxes[0].checked && !boxes[1].checked) {
+          document.body.dataset.crDaily = 'ok';
+          clearInterval(tick);
+        }
+      }
+    }, 40);
+  `);
+  await crDailyPage.waitFor(/data-cr-daily="ok"/, 15000);
+  const dailyAfter = await fs.readFile(dailyFilePath, 'utf8');
+  assert.equal(dailyAfter, dailyDoc.replace('- [ ] first', '- [x] first'));
+
+  // P1 regressions: Daily task toggle with empty LF frontmatter, pure-CR frontmatter,
+  // and external prepend between preview and click (must refresh instead of toggling wrong line).
+  const dailyEdgeCases = [
+    {
+      name: 'empty-fm',
+      initial: '---\n---\n- [ ] first\n- [ ] second\n- [ ] third\n',
+      clickIndex: 2,
+      expected: '---\n---\n- [ ] first\n- [ ] second\n- [x] third\n',
+    },
+    {
+      name: 'cr-fm',
+      initial: '---\rtitle: Daily\r---\r- [ ] first\r- [ ] second\r- [ ] third\r- [ ] fourth\r',
+      clickIndex: 0,
+      expected: '---\rtitle: Daily\r---\r- [x] first\r- [ ] second\r- [ ] third\r- [ ] fourth\r',
+    },
+  ];
+  for (const tc of dailyEdgeCases) {
+    let targetFile = '';
+    const p = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+      const res = await rpc('daily_note', { action: 'read' });
+      targetFile = path.join(vault, res.path);
+      await fs.mkdir(path.dirname(targetFile), { recursive: true });
+      await fs.writeFile(targetFile, tc.initial);
+      return () => {};
+    }, `
+      let phase = 'open';
+      const tick = setInterval(() => {
+        if (phase === 'open') {
+          document.querySelector('[data-tab="daily"]')?.click();
+          phase = 'click';
+        } else if (phase === 'click') {
+          const boxes = document.querySelectorAll('#daily-body input.md-check');
+          if (boxes.length <= ${tc.clickIndex}) return;
+          boxes[${tc.clickIndex}].click();
+          phase = 'wait';
+        } else if (phase === 'wait') {
+          const boxes = document.querySelectorAll('#daily-body input.md-check');
+          if (boxes[${tc.clickIndex}]?.checked) {
+            document.body.dataset.dailyEdge = 'ok';
+            clearInterval(tick);
+          }
+        }
+      }, 30);
+    `);
+    await p.waitFor(/data-daily-edge="ok"/, 12000);
+    assert.equal(await fs.readFile(targetFile, 'utf8'), tc.expected, tc.name);
+  }
+
+  let staleFile = '';
+  let staleRel = '';
+  let staleRpc;
+  let prepended = false;
+  const staleInitial = '- [ ] alpha\n- [ ] beta\n- [ ] gamma\n';
+  const stalePage = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    staleRpc = rpc;
+    const res = await rpc('daily_note', { action: 'read' });
+    staleRel = res.path;
+    staleFile = path.join(vault, res.path);
+    await fs.mkdir(path.dirname(staleFile), { recursive: true });
+    await fs.writeFile(staleFile, staleInitial);
+    return async (tool) => {
+      if (tool === 'daily_note' && !prepended) {
+        prepended = true;
+        await staleRpc('write_note', { path: staleRel, mode: 'prepend', content: '- [ ] inserted' });
+      }
+    };
+  }, `
+    let phase = 'open';
+    const tick = setInterval(() => {
+      if (phase === 'open') {
+        document.querySelector('[data-tab="daily"]')?.click();
+        phase = 'click-stale';
+      } else if (phase === 'click-stale') {
+        const boxes = document.querySelectorAll('#daily-body input.md-check');
+        if (boxes.length !== 3) return;
+        boxes[2].click();
+        phase = 'wait-refreshed';
+      } else if (phase === 'wait-refreshed') {
+        const boxes = document.querySelectorAll('#daily-body input.md-check');
+        if (boxes.length === 4 && [...boxes].every((b) => !b.checked)) {
+          document.body.dataset.dailyStale = 'refreshed';
+          clearInterval(tick);
+        }
+      }
+    }, 40);
+  `);
+  await stalePage.waitFor(/data-daily-stale="refreshed"/, 12000);
+  assert.equal(await fs.readFile(staleFile, 'utf8'), '- [ ] inserted\n\n' + staleInitial);
+});
+
+for (const mode of ['local', 'mcp']) {
+  test(mode + ' editor sends its revision and sees a same-time replacement', { skip: !chrome && 'no Chrome found' }, async (t) => {
+    let revision, saved, polled;
+    const page = await openInChrome(t, chrome, async ({ vault }) => {
+      const note = path.join(vault, 'Plan.md');
+      await fs.writeFile(note, 'initial');
+      return async (tool, args, reply) => {
+        if (tool === 'open_note_editor') revision = reply.result?.source?.revision;
+        if (tool === 'save_note_source' && reply.result) {
+          saved = { expected: args.expectedRevision, actual: reply.result.revision, text: await fs.readFile(note, 'utf8') };
+          await fs.writeFile(note + '.swap', 'Z'.repeat(saved.text.length));
+          const time = reply.result.mtimeMs / 1000;
+          await fs.utimes(note + '.swap', time, time);
+          await fs.rename(note + '.swap', note);
+        }
+        if (tool === 'read_note_source' && reply.result?.source?.startsWith('ZZZ')) polled = args.knownRevision;
+      };
+    }, "const timer = setInterval(() => { const el = document.querySelector('#doc .cm-content'); if (el?.textContent === 'initial') { clearInterval(timer); el.focus(); document.execCommand('insertText', false, 'edit'); } }, 50);", '', { mode });
+    await page.waitFor(/ZZZZZZZZZZZ/, 12000);
+    assert.match(revision, /^[0-9a-f]{64}$/);
+    assert.match(saved.text, /edit/);
+    assert.equal(saved.expected, revision);
+    assert.equal(polled, saved.actual);
+    assert.notEqual(polled, revision);
+  });
+}
+
+test('sidebar discovers vaults automatically, toggles local-only and keeps daily drafts separate', { skip: !chrome && 'no Chrome found' }, async t => {
+  const id = 'cindy-remote:win:00000000-0000-4000-8000-000001abcdef';
+  const otherId = 'cindy-remote:win:00000000-0000-4000-8000-000002abcdef';
+  const peers = [{ id: 'win', name: 'Windows' }];
+  let visibility;
+  const page = await openInChrome(t, chrome, async ({ rpc }) => {
+    const {activeVault} = await rpc('vault_status', { _workbench: true });
+    return async (tool, args, reply) => {
+      if (tool === 'remote_local_only') visibility = args;
+      if (tool === 'remote_devices' || tool === 'remote_local_only') {
+        delete reply.error;
+        reply.result = { available: true, online: true, peers, vaults: [{...activeVault, localOnly: !!visibility?.localOnly}] };
+      }
+      if (tool === 'remote_catalog') {
+        delete reply.error;
+        reply.result = { vaults: [id, otherId].map(id => ({ id, name: 'Remote notes', access: 'read' })) };
+      }
+      if (tool === 'vault_status' && args.vault === id) {
+        delete reply.error;
+        const status = await rpc('vault_status', { _workbench: true });
+        const activeVault = { id, peer: 'win', name: 'Remote notes', exists: true };
+        reply.result = { ...status, activeVault, vaults: [activeVault], writePolicy: { readOnly: true, writeFolders: null } };
+      }
+    };
+  }, `
+    LocalWorkbench.prototype.supportsRemoteVaults = true;
+    const probe = setInterval(async () => {
+      const select = document.querySelector('#vault-select');
+      if (!document.body.classList.contains('reading') || !select.querySelector('option[value^="cindy-remote:"]')) return;
+      clearInterval(probe);
+      const local = select.value;
+      await document.querySelector('#btn-back').onclick();
+      const toggle = document.querySelector('#share-list input');
+      if (toggle.checked || select.querySelector('option[value^="device:"]')) return;
+      toggle.checked = true;
+      await toggle.onchange();
+      const daily = document.querySelector('#daily-input');
+      daily.value = 'local draft';
+      const remote = select.querySelector('option[value^="cindy-remote:"]');
+      if (!remote?.textContent.includes('Windows / Remote notes · 1abcdef') ||
+          !remote.nextElementSibling?.textContent.includes('Remote notes · 2abcdef')) {
+        document.body.dataset.popupIssue = 'duplicate vault names';
+        return;
+      }
+      // Native popup windows may be white even when the sidebar is dark.
+      // Each group and option needs its own opaque foreground/background pair.
+      for (const theme of ['dark', 'light', 'dark']) {
+        window.__setHostTheme(theme);
+        const picker = getComputedStyle(select);
+        if (picker.appearance === 'base-select' &&
+            (picker.alignItems !== 'center' || picker.whiteSpace !== 'nowrap' || picker.overflowX !== 'hidden')) {
+          document.body.dataset.popupIssue = 'vault label alignment';
+          return;
+        }
+        const rows = document.querySelectorAll('#vault-select :is(option, optgroup), #vault-write-scope option');
+        const dark = theme === 'dark';
+        if (select.querySelectorAll('optgroup').length < 2) { document.body.dataset.popupIssue = 'groups'; return; }
+        for (const row of rows) {
+          const style = getComputedStyle(row);
+          if (row.matches(':checked, :disabled') || row.closest('select:disabled')) continue;
+          if (style.color !== (dark ? 'rgb(242, 242, 245)' : 'rgb(24, 24, 27)') ||
+              style.backgroundColor !== (dark ? 'rgb(24, 24, 27)' : 'rgb(255, 255, 255)')) {
+            document.body.dataset.popupIssue = [theme,row.textContent,style.color,style.backgroundColor].join(' ');
+            return;
+          }
+        }
+      }
+      select.value = remote.value;
+      await select.onchange();
+      if (daily.value || !document.querySelector('#btn-new-note').disabled ||
+          !document.querySelector('#vault-write-settings').classList.contains('hidden') ||
+          !document.querySelector('#remote-sharing').classList.contains('hidden')) return;
+      select.value = local;
+      await select.onchange();
+      if (daily.value === 'local draft' && !document.querySelector('#btn-new-note').disabled) {
+        document.body.dataset.deviceSwitch = 'ok';
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-device-switch="ok"|data-popup-issue=/);
+  assert.doesNotMatch(page.dom.match(/data-popup-issue="[^"]*"/)?.[0] || '', /data-popup-issue/);
+  assert.equal(visibility.localOnly, true);
+  assert.ok(!Object.hasOwn(visibility,'peer'));
+});
+
+test('back to search re-queries saved text and removes notes that no longer match', { skip: !chrome && 'no Chrome found' }, async t => {
+  const page = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), 'needle oldtext');
+  }, `
+    const $ = id => document.querySelector(id);
+    const pause = () => new Promise(resolve => setTimeout(resolve, 35));
+    async function waitFor(test) { for (let n = 0; n < 110; n++) { if (test()) return; await pause(); } throw Error('timeout'); }
+    async function edit(value) {
+      $('#note-list button').click();
+      await waitFor(() => $('#doc .cm-content')?.textContent.includes('needle'));
+      const editor = $('#doc .cm-content');
+      editor.focus();
+      document.getSelection().selectAllChildren(editor);
+      document.execCommand('insertText', false, value);
+      await pause();
+      await $('#btn-back').onclick();
+    }
+    (async () => {
+      await waitFor(() => $('#doc .cm-content')?.textContent.includes('oldtext'));
+      await $('#btn-back').onclick();
+      $('#search-input').value = 'needle';
+      $('#search-form').requestSubmit();
+      await waitFor(() => $('#note-list').textContent.includes('oldtext'));
+      await edit('needle updated');
+      await waitFor(() => $('#note-list').textContent.includes('updated'));
+      await edit('unrelated');
+      await waitFor(() => $('#note-list').textContent.includes('No matching notes'));
+      document.body.dataset.searchAfterSave = 'pass';
+    })();
+  `);
+  await page.waitFor(/data-search-after-save="pass"/);
+});
+
+test('overlapping saves expose both texts and keep the other editor’s version intact', { skip: !chrome && 'no Chrome found' }, async t => {
+  let file;
+  const page = await openInChrome(t, chrome, async ({vault}) => {
+    file = path.join(vault, 'Plan.md');
+    await fs.writeFile(file,'base text');
+    return async (tool) => {
+      if (tool === 'open_note_editor') await fs.writeFile(file,'other device version');
+    };
+  }, `
+    const probe = setInterval(() => {
+      const editor = document.querySelector('#doc .cm-content');
+      if (editor?.textContent === 'base text') {
+        editor.focus();
+        document.execCommand('insertText', false, 'my change ');
+      }
+      if (editor?.textContent.includes('my change') &&
+          !document.querySelector('#edit-conflict').classList.contains('hidden') &&
+          document.querySelector('#conflict-source').textContent === 'other device version') {
+        clearInterval(probe);
+        document.body.dataset.twoVersions = 'ok';
+      }
+    }, 40);
+  `);
+  await page.waitFor(/data-two-versions="ok"/);
+  assert.equal(await fs.readFile(file,'utf8'), 'other device version');
 });

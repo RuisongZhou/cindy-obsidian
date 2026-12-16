@@ -73,7 +73,7 @@ const handlers = {
       vaultPath: target.vault.path,
       path: target.path,
       // Bound to the file the user is shown: any later change to it cancels the operation.
-      params: { ...rest, vault: target.vault.id, path: target.path, expectedMtimeMs: target.mtimeMs },
+      params: { ...rest, vault: target.vault.id, path: target.path, expectedMtimeMs: target.mtimeMs, expectedRevision: target.revision },
     });
     return {
       required: true,

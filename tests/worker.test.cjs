@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { execFileSync, spawn } = require('node:child_process');
-const { mkdtempSync } = require('node:fs');
+const { existsSync, mkdtempSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -674,7 +675,9 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.2.4');
+  assert.equal(manifest.version, '1.4.3');
+  assert.equal(manifest.deviceSync, true);
+  assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.fileOpener, undefined);
   assert.ok(manifest.mcpApps.host.settings.every((setting) => setting.id !== 'md_open_prompt'));
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
@@ -711,9 +714,16 @@ test('the sidebar has a single Obsidian entry and both pages come from one sourc
   const host = manifest.mcpApps.host;
 
   // Opening the vault yourself is a local matter: the native page is the only entry the reader starts.
-  // The MCP page stays for what happens inside a task (the workbench Cindy opens in the chat, the input box
-  // entry and one-click save).
+  // The MCP page stays for the workbench Cindy opens in the chat and one-click save.
   assert.ok(manifest.mainView);
+  assert.equal(manifest.mainView.open, 'sidebar');
+  assert.equal(manifest.mainView.html, 'ui/local-workbench.html');
+  assert.ok(!host.contributions.some(item => item.position === 'composer.toolbar'));
+  assert.ok(!host.views.some(view => view.id === 'task-capture'));
+  const capture = host.contributions.find(item => item.position === 'message.body' && item.view === 'reply-capture');
+  assert.deepEqual(capture.match.roles, ['assistant']);
+  assert.equal(capture.arguments.mode, 'capture');
+  assert.equal(host.views.find(view => view.id === capture.view).resourceUri, manifest.mcpApps.ui.tools.open_workbench.resourceUri);
   assert.equal(manifest.mainView.title, manifest.name);
   assert.equal(host.contributions.filter((item) => item.position === 'sidebar.navigation').length, 0);
   assert.equal(host.views.filter((view) => view.scope === 'global').length, 0);
@@ -727,8 +737,31 @@ test('the sidebar has a single Obsidian entry and both pages come from one sourc
     assert.equal(data.mainView.title, data.name, relFile);
   }
 
-  // The native page is generated from page.html, so the two cannot drift apart.
+  // The native page, mermaid-vendor.js, markdown-parser.cjs, and THIRD_PARTY_NOTICES are verified against the editor build.
   execFileSync(process.execPath, [path.join(__dirname, '../scripts/build-local-workbench.mjs'), '--check']);
+  // Always validate bundled vendor artifacts syntax and raw-byte SHA-256 even on a clean checkout without editor node_modules.
+  const mermaidVendorPath = path.join(root, 'ui/mermaid-vendor.js');
+  execFileSync(process.execPath, ['--check', mermaidVendorPath]);
+  const mermaidVendorBytes = await fs.readFile(mermaidVendorPath);
+  const notices = await fs.readFile(path.join(root, 'THIRD_PARTY_NOTICES.md'), 'utf8');
+  const recordedSha = /`ui\/mermaid-vendor\.js`[^`\n]*SHA-256:\s*`([a-f0-9]{64})`/i.exec(notices)?.[1];
+  assert.ok(recordedSha, 'THIRD_PARTY_NOTICES.md must record the SHA-256 of ui/mermaid-vendor.js');
+  assert.equal(createHash('sha256').update(mermaidVendorBytes).digest('hex'), recordedSha, 'ui/mermaid-vendor.js SHA-256 mismatch');
+  assert.ok(mermaidVendorBytes.length > 100 * 1024 && /\bexport\s*\{/.test(mermaidVendorBytes.toString('utf8')), 'mermaid-vendor.js must be a valid ESM bundle');
+  const markdownParserPath = path.join(root, 'node/lib/markdown-parser.cjs');
+  execFileSync(process.execPath, ['--check', markdownParserPath]);
+  const markdownParserBytes = await fs.readFile(markdownParserPath);
+  const recordedParserSha = /`node\/lib\/markdown-parser\.cjs`[^`\n]*SHA-256:\s*`([a-f0-9]{64})`/i.exec(notices)?.[1];
+  assert.ok(recordedParserSha, 'THIRD_PARTY_NOTICES.md must record the SHA-256 of node/lib/markdown-parser.cjs');
+  assert.equal(createHash('sha256').update(markdownParserBytes).digest('hex'), recordedParserSha, 'node/lib/markdown-parser.cjs SHA-256 mismatch');
+  const parserMod = require(markdownParserPath);
+  assert.equal(typeof parserMod.parseMarkdownTree, 'function');
+  assert.equal(typeof parserMod.stripCodeAndInlineMath, 'function');
+  if (existsSync(path.join(__dirname, '../scripts/editor/node_modules')) || process.env.CI) {
+    execFileSync(process.execPath, [path.join(__dirname, '../scripts/editor/build.mjs'), '--check']);
+  }
+  const pageHtmlStat = await fs.stat(path.join(root, 'ui/page.html'));
+  assert.ok(pageHtmlStat.size < 1.5 * 1024 * 1024, 'page.html should not inline Mermaid');
 });
 
 test('partner folders take default destinations only, and reply capture never duplicates', async (t) => {
@@ -1480,4 +1513,891 @@ test('the editor change layer keeps the same state while a note has no marks', a
   assert.equal(state.field(changeLayer).hunks.length, 1);
   state = state.update({ changes: { from: 0, insert: '>> ' } }).state;
   assert.deepEqual(state.field(changeLayer).hunks.map((hunk) => [hunk.from, hunk.to]), [[3, 8]]);
+});
+
+test('markdown metadata scanner and range edits handle LaTeX blocks, inline escapes, block IDs, and O(n) unclosed delimiters', async (t) => {
+  const { extractNoteMetadata, modifyBodyUnderHeading, replaceInBody, scanMarkdownStructure, selectNoteRange } = require('../obsidian-vault/node/lib/markdown.cjs');
+  const note = [
+    '# Real Heading',
+    '',
+    'Keep #real-tag and [[RealLink]] while ignoring $#fake-tag + [[FakeInline]]$ in math.',
+    'Also ignore escaped dollar math $x + \\$1 + [[FakeEscaped]]$ then [[RealAfterEscaped]].',
+    '',
+    '$$',
+    '# Not A Heading',
+    '\\text{#fake-block} + [[FakeBlock]]',
+    '$$',
+    '',
+    '> $$',
+    '> [[FakeQuoted]] #fake-quoted',
+    '> $$',
+    '',
+    '10. item',
+    '',
+    '    $$',
+    '    x [[FakeListContinuation]] #fake-list',
+    '    $$',
+    '',
+    'Price $5 #after-price [[AfterPrice]] to $10 stays intact.',
+  ].join('\n');
+  const meta = extractNoteMetadata(note);
+  assert.deepEqual(meta.headings.map((h) => h.text), ['Real Heading']);
+  assert.deepEqual(meta.tags.sort(), ['after-price', 'real-tag']);
+  assert.deepEqual(meta.wikilinks.map((w) => w.target).sort(), ['AfterPrice', 'RealAfterEscaped', 'RealLink']);
+
+  // P0 regression 1: single-line `$$x$$ tail` must never borrow a later `$$` and delete the next heading.
+  const adjacent = '# A\n$$x$$ tail\n# B\n- [ ] keep [[Keep]] #keep\n$$y$$\n# C\n';
+  const adjacentMeta = extractNoteMetadata(adjacent);
+  assert.deepEqual(adjacentMeta.headings.map((h) => h.text), ['A', 'B', 'C']);
+  assert.equal(adjacentMeta.tasks.total, 1);
+  assert.deepEqual(adjacentMeta.tags, ['keep']);
+  assert.deepEqual(adjacentMeta.wikilinks.map((w) => w.target), ['Keep']);
+  const replacedSection = modifyBodyUnderHeading(adjacent, 'A', 'new', 'replace-section');
+  assert.equal(replacedSection, '# A\n\nnew\n\n# B\n- [ ] keep [[Keep]] #keep\n$$y$$\n# C\n');
+  const replacedHeading = replaceInBody(adjacent, { heading: 'A', find: 'tail', replace: 'TAIL' }, '\n');
+  assert.equal(replacedHeading.body, '# A\n$$x$$ TAIL\n# B\n- [ ] keep [[Keep]] #keep\n$$y$$\n# C\n');
+
+  // P0 regression 2: unclosed list-continuation `  $$` (directly, after lazy paragraph continuation,
+  // after child blockquote/fence, empty ordered markers, cross-container/link-ref Setext, top-level
+  // closed `$$` interrupting a list paragraph, or full-width space U+3000 before `$$`) must never cross
+  // `# B` to borrow a later `$$` in real worker writes or scoped replaces.
+  const tailFromB = '# B\nkeep\n\n$$\ny\n$$\n# C\n';
+  const listContCases = [
+    ['ListMath.md', '# A\n- item\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListLazyParaMath.md', '# A\n- item\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListLazyQuoteMath.md', '# A\n- item\n  > child\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListQuoteMath.md', '# A\n- item\n\n  > child\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListFenceMath.md', '# A\n- item\n\n  ~~~js\n  let x = 1\n  ~~~\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListQuoteBlankMath.md', '# A\n> - item\n>\n>   $$\n>   x\n>\n' + tailFromB, 'item'],
+    ['ListNestedMixedMath.md', '# A\n- item\n  - sub\n\n    > child\n\n    ```js\n    const k = 1\n    ```\n\n    $$\n    x\n\n' + tailFromB, 'item'],
+    ['ListEmptyOrdMath.md', '# A\n- item\n  1.\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListEmptyOrdSiblingMath.md', '# A\n- item\n1.\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListCrossQuoteSetextMath.md', '# A\n- > item\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'item'],
+    ['ListLinkRefSetextMath.md', '# A\n- [id]: url\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'url'],
+    ['ListLinkRefMultiSetextMath.md', '# A\n- [id]:\n  url\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'url'],
+    ['ListLinkRefInvalid.md', '# A\n- [id]:\ncontinued with words\n\n  $$\n  x\n\n' + tailFromB, 'continued'],
+    ['ListLinkRefMultiTitle.md', '# A\n- [id]: url "multi\n  line"\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'continued'],
+    ['HtmlDivMath.md', '# A\n<div>\n$$\n</div>\n\n' + tailFromB, null],
+    ['HtmlCommentMath.md', '# A\n<!--\n$$\n-->\n\n' + tailFromB, null],
+    ['HtmlSourceAfterPara.md', '# A\np\n<source>\n$$\n\n' + tailFromB, null],
+    ['HtmlSearchAfterPara.md', '# A\np\n<search>\n$$\n\n' + tailFromB, null],
+    ['HtmlDivNbsp.md', '# A\np\n<div\u00a0class=x>\n$$\n\n' + tailFromB, null],
+    ['HtmlSourceNbsp.md', '# A\np\n<source\u00a0src=x>\n$$\n\n' + tailFromB, null],
+    ['HtmlSearchNbsp.md', '# A\np\n<search\u00a0id=x>\n$$\n\n' + tailFromB, null],
+    ['ListU2028Math.md', '# A\n- before\u2028after\n\n  $$\n  x\n\n' + tailFromB, 'before'],
+    ['ListU2029Math.md', '# A\n- before\u2029after\n\n  $$\n  x\n\n' + tailFromB, 'before'],
+    ['RefTitlePipeNotTable.md', '# A\n- [id]: /u "title\n  A | B\n  not-sep\n  end"\n  =====\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'continued'],
+    ['ListShortRowLazy.md', '# A\n- A | B\n  --- | ---\n  row\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'row'],
+    ['ListPipeRowLazy.md', '# A\n- A | B\n  --- | ---\n  r1 | r2\ncontinued\n\n  $$\n  x\n\n' + tailFromB, 'r1'],
+    ['QuoteTableOrd1.md', '# A\n> A | B\n> ---|---\n> row\n1. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['QuoteClosedMathOrd2.md', '# A\n> $$\n> z\n> $$\n2. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['QuoteSingleMathOrd2.md', '# A\n> $$z$$\n2. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['QuoteCodeOrd2.md', '# A\n> ```\n> code\n> ```\n2. item\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['Zero01ParaMath.md', '# A\n- item\n01. more\n\n   $$\n   x\n\n' + tailFromB, 'item'],
+    ['Zero001ParenMath.md', '# A\n- item\n001) more\n\n    $$\n    x\n\n' + tailFromB, 'item'],
+    ['Plain1IndentedMath.md', '# A\n- item\n1. more\n\n   $$\n   x\n\n' + tailFromB, 'more'],
+    ['ListTopMathInterrupt.md', '# A\n- item\n$$\n\nx\n$$\n' + tailFromB, 'item'],
+    ['FullwidthSpaceMath.md', '# A\n\u3000$$\n' + tailFromB, null],
+    ['FullwidthSpaceFence.md', '# A\n\u3000```\n' + tailFromB, null],
+  ];
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-math-write-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const vault = path.join(fixture, 'vault');
+  await fs.mkdir(vault);
+  const request = vaultWorker(t, vault);
+  for (const [filename, content, inSectionToken] of listContCases) {
+    assert.deepEqual(extractNoteMetadata(content).headings.map((h) => h.text), ['A', 'B', 'C'], filename);
+    const noteFile = path.join(vault, filename);
+    await fs.writeFile(noteFile, content);
+    // Scoped replace under `# A` for text that only exists in `# B` must fail and leave the file untouched.
+    assert.equal(await request('replace_in_note', { path: filename, heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+    assert.equal(await fs.readFile(noteFile, 'utf8'), content);
+    if (inSectionToken) {
+      await request('replace_in_note', { path: filename, heading: 'A', find: inSectionToken, replace: 'ITEM' });
+      const afterReplace = await fs.readFile(noteFile, 'utf8');
+      assert.equal(afterReplace, content.replace(inSectionToken, 'ITEM'));
+      assert.ok(afterReplace.endsWith(tailFromB));
+    }
+    await request('write_note', { path: filename, mode: 'replace-section', heading: 'A', content: 'new' });
+    assert.equal(await fs.readFile(noteFile, 'utf8'), '# A\n\nnew\n\n' + tailFromB);
+  }
+
+  // P0 regression 3: multi-line link reference definitions and ATX headings containing `|` must never
+  // be swallowed as link-ref continuations or GFM table headers.
+  const refHeadingCases = [
+    ['RefSameLineTitleHeading.md', '# A\n[id]: /note "draft\n', '# B\nkeep"\n# C\n', ['A', 'B', 'C']],
+    ['RefMultiLabelHeading.md', '# A\n[draft\n', '# B\nkeep]: /note\n# C\n', ['A', 'B', 'C']],
+    ['RefNextLineTitleHeading.md', '# A\n[id]: /note\n"draft\n', '# B\nkeep"\n# C\n', ['A', 'B', 'C']],
+    ['AtxPipeNbsp.md', '# A\n', '# B |\u00a0\n--- | ---\nkeep\n# C\n', ['A', 'B |', 'C']],
+    ['AtxPipeBudget.md', '# A\n', '# B | budget\n--- | ---\nkeep\n# C\n', ['A', 'B | budget', 'C']],
+    ['IntroType7NoPipe.md', '# A\nintro\n<widget title="ab">\n---|---\n', '# B\nkeep\n\n# C\n', ['A', 'B', 'C']],
+    ['SetextTableH1.md', '# A\n', 'A | B\n---|---\nr | s\n===\nkeep\n# C\n', ['A', 'A | B\n---|---\nr | s', 'C']],
+    ['SetextPlainH1.md', '# A\n', 'Title\n===\nkeep\n# C\n', ['A', 'Title', 'C']],
+  ];
+  for (const [filename, headPart, tailPart, expectedHeadings] of refHeadingCases) {
+    const content = headPart + tailPart;
+    assert.deepEqual(extractNoteMetadata(content).headings.map((h) => h.text), expectedHeadings, filename);
+    const noteFile = path.join(vault, filename);
+    await fs.writeFile(noteFile, content);
+    assert.equal(await request('replace_in_note', { path: filename, heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+    assert.equal(await fs.readFile(noteFile, 'utf8'), content);
+    await request('write_note', { path: filename, mode: 'replace-section', heading: 'A', content: 'new' });
+    assert.equal(await fs.readFile(noteFile, 'utf8'), '# A\n\nnew\n\n' + tailPart);
+  }
+  const setextH2Tail = 'SubTitle\n---\nkeep\n## C\n';
+  const setextH2Content = '## A\n' + setextH2Tail;
+  assert.deepEqual(extractNoteMetadata(setextH2Content).headings.map((h) => h.text), ['A', 'SubTitle', 'C']);
+  const setextH2File = path.join(vault, 'SetextH2SameLevel.md');
+  await fs.writeFile(setextH2File, setextH2Content);
+  assert.equal(await request('replace_in_note', { path: 'SetextH2SameLevel.md', heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(setextH2File, 'utf8'), setextH2Content);
+  await request('write_note', { path: 'SetextH2SameLevel.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(setextH2File, 'utf8'), '## A\n\nnew\n\n' + setextH2Tail);
+
+  // Single-column pipe header followed by bare `---` (no `|` in separator) is a Setext H2 (matching Lezer/CM6),
+  // whereas `|---|` remains a valid 1-column table.
+  const singleColSetextTail = '| Title |\n---\nkeep\n## C\n';
+  const singleColSetextContent = '## A\n' + singleColSetextTail;
+  assert.deepEqual(extractNoteMetadata(singleColSetextContent).headings.map((h) => h.text), ['A', '| Title |', 'C']);
+  const singleColSetextFile = path.join(vault, 'SingleColSetextH2.md');
+  await fs.writeFile(singleColSetextFile, singleColSetextContent);
+  assert.equal(await request('replace_in_note', { path: 'SingleColSetextH2.md', heading: 'A', find: 'keep', replace: 'wrong-edit' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(singleColSetextFile, 'utf8'), singleColSetextContent);
+  await request('write_note', { path: 'SingleColSetextH2.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(singleColSetextFile, 'utf8'), '## A\n\nnew\n\n' + singleColSetextTail);
+  assert.deepEqual(extractNoteMetadata('## A\n| Title |\n|---|\nkeep\n## C\n').headings.map((h) => h.text), ['A', 'C']);
+
+  // CRLF line endings must preserve HTML block termination, single-line math blocks, and GFM tables identically to LF.
+  assert.deepEqual(extractNoteMetadata('# A\r\n<div>\r\nx\r\n\r\n# B\r\n').headings.map((h) => h.text), ['A', 'B']);
+  assert.equal(scanMarkdownStructure('$$x^2$$\r\n').lines[0].inMath, true);
+  assert.deepEqual(extractNoteMetadata('# A\r\n| a | b |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\n# B\r\n').headings.map((h) => h.text), ['A', 'B']);
+
+  // Fence info string containing `|` must remain a fenced code block (not a table exposing `# B`).
+  const fencePipeContent = '# A\n~~~a|b\n---|---\n# B\nkeep\n~~~\n# C\n';
+  assert.deepEqual(extractNoteMetadata(fencePipeContent).headings.map((h) => h.text), ['A', 'C']);
+  const fencePipeFile = path.join(vault, 'FenceInfoPipe.md');
+  await fs.writeFile(fencePipeFile, fencePipeContent);
+  assert.equal(await request('replace_in_note', { path: 'FenceInfoPipe.md', heading: 'B', find: 'keep', replace: 'wrong' }), 'HEADING_NOT_FOUND');
+  assert.equal(await fs.readFile(fencePipeFile, 'utf8'), fencePipeContent);
+
+  // P0 regression 4: GFM table inside a multi-line link-ref title, empty `*`/`+` exiting a list table,
+  // closed math blocks with `|`, and type-7 HTML blocks with `|` must not create phantom `# B` headings.
+  const noPhantomBCases = [
+    ['RefTitleTable.md', '# A\n- [id]: /u "title\n  A | B\n  ---|---\n  end"\n  =====\ncontinued\n\n  $$\n' + tailFromB],
+    ['TableExitStar.md', '# A\n- A | B\n  ---|---\n  row\n*\n\n  $$\n  x\n\n' + tailFromB],
+    ['TableExitPlus.md', '# A\n- A | B\n  ---|---\n  row\n+\n\n  $$\n  x\n\n' + tailFromB],
+    ['MathMultiPipeTable.md', '# A\n$$a|b\n---|---\n# B\nkeep\n$$\n# C\n'],
+    ['Type7HtmlPipeTable.md', '# A\n<widget title="a|b">\n---|---\n# B\nkeep\n\n# C\n'],
+    ['IntroType7Pipe.md', '# A\nintro\n<widget title="a|b">\n---|---\n# B\nkeep\n\n# C\n'],
+    ['QuoteTableOrd2.md', '# A\n> A | B\n> ---|---\n> row\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteTablePlain.md', '# A\n> A | B\n> ---|---\n> row\ncontinued\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteParaOrd2.md', '# A\n> para\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteTableLoneMathOrd2.md', '# A\n> A | B\n> ---|---\n> row\n> $$\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteEscapedMathOrd2.md', '# A\n> $$x\\$$\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['QuoteHtmlCommentMathOrd2.md', '# A\n> <!--\n> $$\n> -->\n> para\n> $$\n2. item\n\n   $$\n   x\n\n' + tailFromB],
+    ['ListIndent1Math.md', '# A\n- item\n $$\n# B\nkeep\n$$\n# C\n'],
+    ['SelfClosingWidgetMath.md', '# A\n<widget/>\n$$\n\n# B\nkeep\n$$\n# C\n'],
+    ['TableIndent4RowOrd2.md', '# A\na|b\n---|---\n    row\n2. item\n\n   $$\n# B\nkeep\n$$\n# C\n'],
+  ];
+  for (const [filename, content] of noPhantomBCases) {
+    assert.deepEqual(extractNoteMetadata(content).headings.map((h) => h.text), ['A', 'C'], filename);
+    const noteFile = path.join(vault, filename);
+    await fs.writeFile(noteFile, content);
+    assert.equal(await request('replace_in_note', { path: filename, heading: 'B', find: 'keep', replace: 'wrong' }), 'HEADING_NOT_FOUND');
+    assert.equal(await request('write_note', { path: filename, mode: 'replace-section', headingPath: ['B'], content: 'new' }), 'HEADING_NOT_FOUND');
+    assert.equal(await fs.readFile(noteFile, 'utf8'), content);
+  }
+  assert.deepEqual(extractNoteMetadata('# A\n$$a|b$$\n---|---\n# B\n').headings.map((h) => h.text), ['A', 'B']);
+  assert.deepEqual(extractNoteMetadata('# A\n$$a|b\n---|---\n1 | 2\n\n# B\n').headings.map((h) => h.text), ['A', 'B']);
+
+  // Negative controls for lazy continuation: de-indented headings, HTML blocks, or non-paragraph blocks must exit the list stack.
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n# Mid\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'Mid', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- # ListH\nnot-lazy\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n\nnot-lazy\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n  ===\nnot-lazy\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n<div>\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  assert.deepEqual(
+    extractNoteMetadata('# A\n- item\n1. more\n\n  $$\n  x\n\n' + tailFromB).headings.map((h) => h.text),
+    ['A', 'C'],
+  );
+  // Fake block ID inside an HTML block must also be ignored.
+  assert.throws(() => selectNoteRange('<div>\nfake ^h1\n</div>\n', { blockId: 'h1' }), { code: 'BLOCK_NOT_FOUND' });
+
+  // P1 regression: fake `^id` inside a math block is ignored, while external block IDs work.
+  const withFakeBlockId = '$$\nx ^2\n$$\n\nreal ^2\n';
+  const range2 = selectNoteRange(withFakeBlockId, { blockId: '2' });
+  assert.equal(range2.content, 'real');
+  assert.equal(replaceInBody(withFakeBlockId, { blockId: '2', find: 'real', replace: 'updated', dryRun: true }, '\n').count, 1);
+  assert.throws(() => selectNoteRange('$$\nx ^only\n$$\n', { blockId: 'only' }), { code: 'BLOCK_NOT_FOUND' });
+  assert.equal(selectNoteRange('$$\nx^2\n$$\n\n^eq1\n', { blockId: 'eq1' }).content, '$$\nx^2\n$$');
+  assert.equal(selectNoteRange('$$x^2$$ ^eq2\n', { blockId: 'eq2' }).content, '$$x^2$$');
+
+  // P0 regressions: standalone CR (`\r`) line breaks and empty ATX headings (`#`) must act as section boundaries.
+  const crTail = '# B\nkeep\n# C\n- [ ] first\n- [ ] second\n';
+  const crDoc = '# A\nfirst\r' + crTail;
+  assert.deepEqual(extractNoteMetadata(crDoc).headings.map((h) => h.text), ['A', 'B', 'C']);
+  const crFile = path.join(vault, 'StandaloneCr.md');
+  await fs.writeFile(crFile, crDoc);
+  assert.equal(await request('replace_in_note', { path: 'StandaloneCr.md', heading: 'A', find: 'keep', replace: 'wrong' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(crFile, 'utf8'), crDoc);
+  await request('write_note', { path: 'StandaloneCr.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(crFile, 'utf8'), '# A\n\nnew\n\n' + crTail);
+
+  const emptyHeadingTail = '#\nkeep\n# C\n';
+  const emptyHeadingDoc = '# A\n' + emptyHeadingTail;
+  const emptyHeadingFile = path.join(vault, 'EmptyAtxHeading.md');
+  await fs.writeFile(emptyHeadingFile, emptyHeadingDoc);
+  assert.equal(await request('replace_in_note', { path: 'EmptyAtxHeading.md', heading: 'A', find: 'keep', replace: 'wrong' }), 'REPLACEMENT_COUNT_MISMATCH');
+  assert.equal(await fs.readFile(emptyHeadingFile, 'utf8'), emptyHeadingDoc);
+  await request('write_note', { path: 'EmptyAtxHeading.md', mode: 'replace-section', heading: 'A', content: 'new' });
+  assert.equal(await fs.readFile(emptyHeadingFile, 'utf8'), '# A\n\nnew\n\n' + emptyHeadingTail);
+
+  // P1 regression: unclosed fenced code inside a blockquote or list item ends on dedent/blank line,
+  // so appending a new heading must NOT inject a stray top-level closing ``` that opens a new code block;
+  // top-level unclosed ~~~ or ```` fences must close with their matching marker.
+  for (const [filename, content, expectCloser] of [
+    ['QuotedUnclosedFence.md', '# A\n> ```\n> example\n', null],
+    ['ListUnclosedFence.md', '# A\n- ```\n  example\n', null],
+    ['TopTildeUnclosedFence.md', '# A\n~~~\ncode\n', '~~~'],
+    ['TopFourTickUnclosedFence.md', '# A\n````\ncode\n', '````'],
+  ]) {
+    const file = path.join(vault, filename);
+    await fs.writeFile(file, content);
+    await request('write_note', { path: filename, mode: 'append-heading', heading: 'New', content: 'body' });
+    const readNew = await request('read_note', { path: filename, heading: 'New' });
+    assert.equal(readNew.content.includes('body'), true, filename);
+    const written = await fs.readFile(file, 'utf8');
+    if (expectCloser === null) {
+      assert.ok(!/^```$/m.test(written), `${filename} must not add a stray top-level fence`);
+    } else {
+      assert.ok(written.includes('\n' + expectCloser + '\n'), `${filename} must close with ${expectCloser}`);
+    }
+  }
+
+  // P2 regression: currency `$` in adjacent table cells must not swallow real wikilinks/tags in middle columns.
+  const currencyTable = '| a | b | c |\n|---|---|---|\n| $5 | [[Real]] #todo | US$ |\n';
+  const currencyMeta = extractNoteMetadata(currencyTable);
+  assert.deepEqual(currencyMeta.wikilinks.map((w) => w.target), ['Real']);
+  assert.ok(currencyMeta.tags.includes('todo'));
+
+  // P1/P2 regression: truly unclosed `$$ x` lines (zero closed math blocks) must stay linear via `noCloseUntil`.
+  const makeUnclosed = (count) => Array(count).fill('$$ x').join('\n') + '\n';
+  const smallDoc = makeUnclosed(2000);
+  const largeDoc = makeUnclosed(10000);
+  const tSmallStart = process.hrtime.bigint();
+  const smallStruct = scanMarkdownStructure(smallDoc);
+  const tSmallMs = Number(process.hrtime.bigint() - tSmallStart) / 1e6;
+  const tLargeStart = process.hrtime.bigint();
+  const largeStruct = scanMarkdownStructure(largeDoc);
+  const tLargeMs = Number(process.hrtime.bigint() - tLargeStart) / 1e6;
+  assert.ok(smallStruct.lines.every((line) => !line.inMath), 'unclosed $$ x fixture must contain zero closed math blocks');
+  assert.ok(largeStruct.lines.every((line) => !line.inMath), 'large unclosed $$ x fixture must contain zero closed math blocks');
+  assert.ok(tLargeMs < 250 && tLargeMs < Math.max(tSmallMs * 12, 50), `expected linear scaling, got ${tSmallMs.toFixed(1)}ms -> ${tLargeMs.toFixed(1)}ms`);
+
+  // P1/P2 regressions on page.html's unified @lezer/markdown preview renderer:
+  // linear scaling on repeated `> para\n2. item\n`, table overflow text preservation,
+  // full bare URLs with query/fragment, and inline rendering inside unresolved brackets.
+  const vm = require('node:vm');
+  const pageHtml = await fs.readFile(path.join(__dirname, '../obsidian-vault/ui/page.html'), 'utf8');
+  assert.ok(!pageHtml.includes('id="vendor-markdown-it"'), 'page.html must no longer inline vendor-markdown-it');
+  const vendorEditor = pageHtml.match(/<script id="vendor-note-editor">([\s\S]*?)<\/script>/)[1];
+  const sandbox = {};
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(vendorEditor, sandbox);
+  const { renderMarkdownHtml } = sandbox.NoteEditorBundle;
+  assert.equal(typeof renderMarkdownHtml, 'function');
+  const tQ256Start = process.hrtime.bigint();
+  renderMarkdownHtml('> para\n2. item\n'.repeat(256));
+  const tQ256Ms = Number(process.hrtime.bigint() - tQ256Start) / 1e6;
+  const tQ1024Start = process.hrtime.bigint();
+  const q1024Html = renderMarkdownHtml('> para\n2. item\n'.repeat(1024));
+  const tQ1024Ms = Number(process.hrtime.bigint() - tQ1024Start) / 1e6;
+  assert.ok(q1024Html.includes('<blockquote>'), 'repeated quote fixture must render blockquote');
+  assert.ok(tQ1024Ms < 150 && tQ1024Ms < Math.max(tQ256Ms * 10, 40), `expected linear quote preview scaling, got ${tQ256Ms.toFixed(1)}ms -> ${tQ1024Ms.toFixed(1)}ms`);
+
+  const wideRow = (x) => Array(257).fill(x).join('|');
+  const overflowHtml = renderMarkdownHtml(wideRow('field') + '\n' + wideRow('---') + '\n' + 'item\n'.repeat(256) + 'final recorded total\n\n# Next\n');
+  assert.ok(overflowHtml.includes('final recorded total'), 'table overflow must preserve remaining prose');
+  assert.ok(overflowHtml.includes('<h1>Next</h1>'), 'heading after table overflow must still render');
+  const bareUrlHtml = renderMarkdownHtml('https://example.org?ticket=42 and https://example.org#current and [https://example.org](https://example.net/page) and **https://example.org**\n');
+  assert.ok(bareUrlHtml.includes('href="https://example.org?ticket=42"'));
+  assert.ok(bareUrlHtml.includes('href="https://example.org#current"'));
+  assert.ok(bareUrlHtml.includes('<a href="https://example.net/page">https://example.org</a>'));
+  assert.ok(bareUrlHtml.includes('<strong><a href="https://example.org">https://example.org</a></strong>'));
+  const bracketHtml = renderMarkdownHtml('[sum $x$ or *y*]\n');
+  assert.ok(bracketHtml.includes('data-math="x"') && bracketHtml.includes('<em>y</em>'));
+});
+
+test('same-time replacements invalidate editor snapshots and confirmation cards', async (t) => {
+  const { vault, request, ask, decide, read } = await confirmationFixture(t, 'obsidian-revision-');
+  const file = path.join(vault, 'Plan.md');
+  const replace = async (text) => {
+    const stamp = new Date(1700000000000);
+    await fs.writeFile(file + '.new', text);
+    await fs.utimes(file + '.new', stamp, stamp);
+    await fs.rename(file + '.new', file);
+  };
+  await replace('old');
+  const card = await ask('delete_note', { path: 'Plan.md' });
+  const first = await request('read_note_source', { path: 'Plan.md' });
+  const poll = () => request('read_note_source', { path: first.path, knownRevision: first.revision, knownSize: first.size, knownMtimeMs: first.mtimeMs });
+  assert.equal((await poll()).unchanged, true);
+  await replace('new');
+  assert.equal((await poll()).source, 'new');
+  assert.equal(await request('save_note_source', { path: first.path, content: 'mine', expectedRevision: first.revision, expectedMtimeMs: first.mtimeMs }), 'WRITE_CONFLICT');
+  assert.equal((await decide(card.confirmationId)).errorCode, 'WRITE_CONFLICT');
+  assert.equal(await read('Plan.md'), 'new');
+});
+
+test('missing overwrite targets cannot be replaced without a card if created during dispatch', async (t) => {
+  const { vault, request, read } = await confirmationFixture(t, 'obsidian-dispatch-');
+  let listener;
+  const sent = [];
+  require('node:vm').runInNewContext(await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8'), {
+    cindy: {
+      onHostMessage(handler) { listener = handler; },
+      send: async (message) => sent.push(message),
+      node: { async request({ method, params }) {
+        const result = await request(method, params);
+        if (method === 'request_confirmation') {
+          assert.equal(result.required, false);
+          await fs.writeFile(path.join(vault, result.path), 'external');
+        }
+        return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+      } },
+    },
+    fetch: async () => ({ ok: true, json: async () => ({ custom_vaults: [vault] }) }),
+  });
+  for (const [tool, args] of [['write_note', { path: 'New.md', mode: 'overwrite', content: 'mine' }],
+    ['canvas_ops', { path: 'New.canvas', action: 'overwrite', nodes: [] }]]) {
+    await listener({ type: 'tool-call', tool, args, callId: 'dispatch' });
+    assert.equal(await read(args.path), 'external');
+    assert.equal(sent.at(-1).result.isError, true);
+  }
+});
+
+test('partner defaults cannot traverse into another folder and foreign paths are rejected', async (t) => {
+  const { request } = await confirmationFixture(t, 'obsidian-defaults-');
+  const create = (name) => request('write_note', { path: name, content: 'draft', _companion: { id: 'a', folder: '伙伴/A' } });
+  assert.equal(await create('Inbox/../B/test.md'), 'INVALID_PATH');
+  assert.equal(await create('C:\\Users\\other\\draft.md'), 'INVALID_PATH');
+  assert.equal(await create('\\\\MBP\\Share\\file.md'), 'INVALID_PATH');
+  assert.equal((await create('Inbox\\sub\\note.md')).path, '伙伴/A/sub/note.md');
+  assert.equal(await create('[[C:\\Users\\other\\draft.md]]'), 'INVALID_PATH');
+  const scoped = await request('search_notes', { folder: '伙伴\\A\\sub', query: 'draft' });
+  assert.equal(scoped.results[0].path, '伙伴/A/sub/note.md');
+  assert.equal((await create('Projects/draft.md')).path, 'Projects/draft.md');
+});
+
+test('an invalidated scan cannot publish stale results over a newer scan', async (t) => {
+  const { scanVaultIndex, invalidateVaultCache, getCachedVaultIndex } = require('../obsidian-vault/node/lib/vault-index.cjs');
+  const vault = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-race-')));
+  t.after(() => { invalidateVaultCache(vault); return fs.rm(vault, { recursive: true, force: true }); });
+  const original = fs.readdir;
+  let release;
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  t.mock.method(fs, 'readdir', async (...args) => {
+    const files = await original(...args);
+    if (args[0] === vault && !release) {
+      started();
+      await new Promise(resolve => { release = resolve; });
+    }
+    return files;
+  });
+  const old = scanVaultIndex(vault);
+  await ready;
+  await fs.writeFile(path.join(vault, 'New.md'), 'fresh');
+  invalidateVaultCache(vault);
+  const current = scanVaultIndex(vault);
+  const newer = await scanVaultIndex(vault, true);
+  release();
+  await old;
+  assert.equal((await current).notes.length, 1);
+  assert.equal(getCachedVaultIndex(vault), newer);
+});
+
+test('relative links, uppercase extensions and Unicode aliases survive incremental scans', async (t) => {
+  const { request, vault } = await confirmationFixture(t, 'obsidian-relative-');
+  await fs.mkdir(path.join(vault, 'Sub'));
+  await fs.writeFile(path.join(vault, 'Sub/A.md'), '[[../Plan.MD]]');
+  await fs.writeFile(path.join(vault, 'Plan.MD'), '---\naliases: [Café]\n---\nshared token');
+  const search = () => request('search_notes', { query: 'shared', refresh: true });
+  const [hit] = (await search()).results;
+  assert.equal(hit.title, 'Plan');
+  assert.equal(hit.backlinkCount, 1);
+  const links = await request('resolve_links', { from: 'Sub/A.md', targets: ['../Plan', 'Cafe\u0301', '../../Plan'] });
+  assert.deepEqual(links.links.map(link => link.path), ['Plan.MD', 'Plan.MD', null]);
+  await fs.writeFile(path.join(vault, 'Sub/A.md'), 'no links here');
+  assert.equal((await search()).results[0].backlinkCount, 0);
+  await fs.unlink(path.join(vault, 'Plan.MD'));
+  assert.equal((await search()).totalMatches, 0);
+});
+
+test('failed settings reads never turn a font preference into a vault policy reset', async () => {
+  const { LocalWorkbench } = await import('../obsidian-vault/ui/local-transport.js');
+  const writes = [];
+  const save = () => LocalWorkbench.prototype.savePreferences.call({}, { fontSize: '18' });
+  const original = global.fetch;
+  try {
+    for (const [ok, data] of [[false, {}], [true, null], [true, []]]) {
+      global.fetch = async (_, opts) => {
+        if (opts) writes.push(opts);
+        return { ok, json: async () => data };
+      };
+      await save();
+    }
+    assert.equal(writes.length, 0);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('simulated partner workbench and executor share a vault, guard stale saves and retry a lost reply', async (t) => {
+  const { vault, vaultId, request, read, home } = await confirmationFixture(t, 'obsidian-partner-bridge-');
+  const settings = { custom_vaults: [vault], companion_folders: { b1: { folder: 'Partners/One' }, b2: { folder: 'Partners/Two' } } };
+  const main = await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8');
+  const tools = require('../obsidian-vault/ghost.json').mcpApps.ui.tools;
+  let offline = false;
+  function bridge(worker) {
+    let listener, response;
+    require('node:vm').runInNewContext(main, {
+      fetch: async () => ({ ok: true, json: async () => settings }),
+      cindy: {
+        onHostMessage(fn) { listener = fn; },
+        send: async (msg) => { response = msg.result.structuredContent; },
+        targets: { resolve: async ({ session }) => {
+          if (offline) throw Object.assign(new Error('disconnected'), { code: 'REMOTE_UNAVAILABLE' });
+          return { kind: 'bot', id: session === 'main-1' ? 'b1' : 'b2', label: 'Same name' };
+        } },
+        node: { request: async ({ method, params }) => {
+          const result = await worker(method, params);
+          return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+        } },
+      },
+    });
+    return async (tool, args, session) => {
+      assert.ok(tools[tool].visibility.includes(session ? 'model' : 'app'));
+      response = null;
+      await listener({ type: 'tool-call', tool, callId: 'synthetic', args: {
+        vault: vaultId, ...args, ...(session && { session_context: { session_id: session, workdir_is_local: false, workdir: '/viewer/only' } }),
+      } });
+      return response;
+    };
+  }
+  const call = bridge(request);
+  const first = await call('write_note', { path: 'Plan.md', content: '# Hello' }, 'main-1');
+  assert.equal(first.path, 'Partners/One/Plan.md');
+  const second = await call('write_note', { path: 'Plan.md', content: '# Other' }, 'main-2');
+  assert.equal(second.path, 'Partners/Two/Plan.md');
+  const completion = require('../obsidian-vault/ghost.json').mcpApps.host.contributions
+    .find(item => item.position === 'composer.completion' && item.trigger === '@');
+  const { items } = await call(completion.tool, { trigger: completion.trigger, query: 'Plan' });
+  assert.deepEqual(Array.from(items, item => item.insertText).sort(), [
+    '[[Partners/One/Plan|Plan]] (Obsidian: Partners/One/Plan.md)',
+    '[[Partners/Two/Plan|Plan]] (Obsidian: Partners/Two/Plan.md)',
+  ]);
+  const opened = await call('open_workbench', { path: first.path }, 'main-1');
+  assert.equal(opened.companion.id, 'b1');
+  assert.equal(opened.status.executionHost, os.hostname());
+  assert.equal(opened.initialNote.path, first.path);
+  const { source } = await call('open_note_editor', { path: first.path });
+  const save = { path: first.path, content: 'viewer edit', expectedMtimeMs: source.mtimeMs, expectedRevision: source.revision };
+  assert.equal((await call('save_note_source', save)).action, 'edited');
+  await call('write_note', { path: first.path, mode: 'append', content: 'partner edit' }, 'main-1');
+  assert.equal((await call('save_note_source', save)).errorCode, 'WRITE_CONFLICT');
+  assert.match((await call('read_note_source', { path: first.path })).source, /viewer edit[\s\S]+partner edit/);
+  assert.equal(await read(second.path), '# Other\n');
+  const capture = { sessionId: 'main-1', content: '# Reply', idempotencyKey: 'lost-response' };
+  await call('capture_reply', capture);
+  await request.stop();
+  const reconnect = bridge(vaultWorker(t, vault, { home }));
+  const replay = await reconnect('capture_reply', capture);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.path, 'Partners/One/Reply.md');
+  assert.equal((await reconnect('capture_reply', { ...capture, content: '# Changed' })).errorCode, 'IDEMPOTENCY_KEY_REUSED');
+  assert.deepEqual((await fs.readdir(path.join(vault, 'Partners/One'))).sort(), ['Plan.md', 'Reply.md']);
+  offline = true;
+  const next = { sessionId: 'main-2', content: '# Draft', idempotencyKey: 'after-timeout' };
+  assert.equal((await reconnect('capture_reply', next)).writeNotCommitted, true);
+  assert.equal(existsSync(path.join(vault, 'Inbox')), false);
+  offline = false;
+  assert.equal((await reconnect('capture_reply', next)).path, 'Partners/Two/Draft.md');
+});
+
+test('a scan reuses only unchanged files, skips unreadable bodies and preserves byte limits', async (t) => {
+  const { scanVaultIndex, invalidateVaultCache } = require('../obsidian-vault/node/lib/vault-index.cjs');
+  const { MAX_NOTE_INDEX_BYTES } = require('../obsidian-vault/node/lib/constants.cjs');
+  const vault = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-budget-')));
+  t.after(() => { invalidateVaultCache(vault); return fs.rm(vault, { recursive: true, force: true }); });
+  const file = name => path.join(vault, name + '.md');
+  const mtime = new Date(1700000000000);
+  await fs.writeFile(file('bad'), Buffer.from([0xff]));
+  await fs.writeFile(file('large'), Buffer.alloc(MAX_NOTE_INDEX_BYTES + 1));
+  for (let i = 0; i < 12; i++) {
+    await fs.writeFile(file(i), 'value ' + i);
+    await fs.utimes(file(i), mtime, mtime);
+  }
+  const first = await scanVaultIndex(vault);
+  assert.equal(first.notes.filter(note => note.bodyIndexed).length, 12);
+  assert.equal(first.warnings.length, 1);
+  await fs.writeFile(file('bad'), 'fixed');
+  await fs.writeFile(file('1') + '.new', 'other 1');
+  await fs.utimes(file('1') + '.new', mtime, mtime);
+  await fs.rename(file('1') + '.new', file('1'));
+  const next = await scanVaultIndex(vault, true);
+  assert.equal(next.notes.filter(note => note.bodyIndexed).length, 13);
+  assert.equal(next.warnings.length, 0);
+  assert.equal(next.byPath.get('1.md').note.searchBody, 'other 1');
+  assert.equal(next.byPath.get('2.md').note, first.byPath.get('2.md').note);
+  assert.equal(next.byPath.get('large.md').note.bodyIndexed, false);
+});
+
+test('an edit cannot recreate a deleted note or replace a file that appeared before commit', async (t) => {
+  const { atomicWriteUtf8File } = require('../obsidian-vault/node/lib/vault-files.cjs');
+  const { resolveSafeVaultTarget } = require('../obsidian-vault/node/lib/paths.cjs');
+  const { vault, read } = await confirmationFixture(t, 'obsidian-file-races-');
+  const absent = resolveSafeVaultTarget(vault, 'New.md');
+  await fs.writeFile(absent.abs, 'theirs');
+  await assert.rejects(atomicWriteUtf8File(vault, absent, 'mine'), { code: 'NOTE_ALREADY_EXISTS' });
+  assert.equal(await read('New.md'), 'theirs');
+  const target = resolveSafeVaultTarget(vault, 'New.md');
+  const { mtimeMs } = await fs.stat(target.abs);
+  await fs.unlink(target.abs);
+  await assert.rejects(atomicWriteUtf8File(vault, target, 'mine', { expectedMtimeMs: mtimeMs }), { code: 'WRITE_CONFLICT' });
+  assert.equal(existsSync(target.abs), false);
+});
+
+// Two resident plugin instances, each with an independent real JSON-RPC worker.
+// Only the Cindy host (device links, native BroadcastChannel and KV) is simulated.
+async function pairedWorkbenches(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-peers-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = await fs.readFile(path.join(__dirname, '../obsidian-vault/main.js'), 'utf8');
+  const hosts = new Map();
+  const replies = new Map();
+  for (const name of ['Mac', 'Windows']) {
+    const home = path.join(root, name);
+    const vault = path.join(home, 'Vault');
+    const other = path.join(home, 'Private');
+    await fs.mkdir(path.join(vault, 'Notes'), { recursive: true });
+    await fs.mkdir(other);
+    await fs.writeFile(path.join(vault, 'Notes/Plan.md'), '# ' + name + '\n[[Other]]');
+    await fs.writeFile(path.join(vault, 'Notes/Other.md'), '[[Plan]]');
+    const rpc = vaultWorker(t, vault, { home });
+    const peer = name === 'Mac' ? 'Windows' : 'Mac';
+    const settings = { custom_vaults: [vault, other], daily_folder: 'Journal' };
+    const host = { vault, settings, frames: [], ready: true };
+    hosts.set(name, host);
+    const pending = new Map();
+    class Channel {
+      constructor(channel) { if (channel === 'obsidian-local-workbench-v1') host.channel = this; }
+      postMessage({ id, result }) { pending.get(id)(structuredClone(result.structuredContent)); pending.delete(id); }
+    }
+    const cindy = {
+      onHostMessage(listener) { host.receive = listener; },
+      node: { async request({ method, params }) {
+        const result = await rpc(method, params);
+        return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+      } },
+      async deviceSync(frame) {
+        if (frame.op === 'status') return { ok: true, online: host.ready, peers: [{ deviceId: peer, deviceName: peer }] };
+        const wire = JSON.stringify(frame);
+        assert.ok(Buffer.byteLength(wire) < 64000);
+        host.frames.push(frame);
+        if (frame.op === 'reply') {
+          replies.set(frame.requestId, JSON.parse(wire).data);
+          return { ok: true };
+        }
+        if (!host.ready) return { ok: false, code: 'SYNC_OFFLINE' };
+        assert.equal(frame.peer, peer);
+        const requestId = crypto.randomUUID();
+        await hosts.get(peer).receive({ type: 'device-sync-request', peer: host.sender || name, requestId, data: JSON.parse(wire).data });
+        const data = replies.get(requestId);
+        replies.delete(requestId);
+        if (host.drop) {
+          host.drop = false;
+          return { ok: false, code: 'SYNC_RESULT_UNKNOWN' };
+        }
+        return { ok: true, data };
+      },
+    };
+    host.cindy = cindy;
+    host.call = (tool, args = {}) => new Promise(resolve => {
+      const id = crypto.randomUUID();
+      pending.set(id, resolve);
+      host.channel.onmessage({ data: { kind: 'request', tool, args, id } });
+    });
+    host.restart = () => require('node:vm').runInNewContext(source, {
+      cindy, crypto, BroadcastChannel: Channel, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
+      fetch: async (_, opts) => {
+        if (opts?.method === 'PUT' && !host.settingsUnavailable) Object.assign(settings, JSON.parse(opts.body));
+        return { ok: !host.settingsUnavailable, json: async () => structuredClone(settings) };
+      },
+    });
+    host.restart();
+    const { activeVault } = await host.call('vault_status');
+    host.localOnly = (localOnly, ref = activeVault) => host.call('remote_local_only', {
+      localOnly, vault: ref.id, path: ref.path,
+    });
+    host.readOnly = () => { settings.vault_write_policies = { [vault]: {readOnly:true,writeFolders:null} }; };
+    host.catalog = async () => (await host.call('remote_catalog', { peer })).vaults;
+  }
+  return [hosts.get('Mac'), hosts.get('Windows')];
+}
+
+test('remote discovery and owner permissions are peer-bound, revocable and fail closed', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  assert.equal((await mac.call('remote_devices')).peers[0].name, 'Windows');
+  const initial = await mac.catalog();
+  assert.equal(initial.length, 2);
+  assert.equal(initial[0].access, 'edit');
+  const {vaults} = await win.call('vault_status');
+  await win.localOnly(true, vaults.find(v => v.name === 'Private'));
+  win.readOnly();
+  const catalog = await mac.catalog();
+  assert.equal(catalog.length, 1);
+  const vault = catalog[0].id;
+  const status = await mac.call('vault_status', { vault });
+  assert.equal(status.activeVault.id, vault);
+  assert.equal(status.writePolicy.readOnly, true);
+  assert.doesNotMatch(JSON.stringify([catalog, status]), /Private|obsidian-peers/);
+  const create = { vault, path: 'Denied.md', mode: 'create', content: '', idempotencyKey: crypto.randomUUID() };
+  assert.equal((await mac.call('write_note', create)).errorCode, 'VAULT_READ_ONLY');
+  assert.equal((await mac.call('open_in_obsidian', { vault })).errorCode, 'SHARE_DENIED');
+  mac.sender = 'Another';
+  assert.equal((await mac.call('remote_catalog',{peer:'Windows'})).errorCode, 'SHARE_DENIED');
+  assert.equal((await mac.call('vault_status', { vault })).errorCode, 'SHARE_DENIED');
+  mac.sender = '';
+  win.settingsUnavailable = true;
+  assert.ok((await mac.call('list_files', { vault })).errorCode);
+  win.settingsUnavailable = false;
+  win.ready = false;
+  assert.equal((await win.localOnly(true)).vaults[0].localOnly, true);
+  assert.equal((await mac.call('vault_status', { vault })).errorCode, 'SHARE_DENIED');
+  delete mac.cindy.deviceSync;
+  assert.equal((await mac.call('remote_devices')).available, false);
+  assert.equal((await mac.call('vault_status')).activeVault.path, mac.vault);
+  assert.equal((await mac.call('write_note', create)).errorCode, 'SYNC_OFFLINE');
+  assert.ok(!existsSync(path.join(mac.vault, 'Denied.md')));
+});
+
+test('remote tree, search, links and multi-frame Unicode edits target the owner only', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const [{ id: vault }] = await mac.catalog();
+  const file = 'Notes/Plan.md';
+  const target = path.join(win.vault, file);
+  const listing = await mac.call('list_files', { vault, folder: 'Notes', extension: 'md' });
+  assert.equal(listing.entries.length, 2);
+  const results = await mac.call('search_notes', { vault, query: 'Windows' });
+  assert.equal(results.results[0].path, file);
+  const links = await mac.call('resolve_links', { vault, from: file, targets: ['Other'] });
+  assert.equal(links.links[0].path, 'Notes/Other.md');
+  const opened = await mac.call('open_note_editor', { vault, path: file });
+  assert.equal(opened.note.backlinks.length, 1);
+  assert.equal(opened.source.vault.id, vault);
+  const content = '雪🪴"\\\n'.repeat(16000);
+  const edit = { vault, path: file, content, expectedRevision: opened.source.revision, expectedMtimeMs: opened.source.mtimeMs };
+  win.settings.vault_write_policies = { [win.vault]: { readOnly: false, writeFolders: ['Journal'] } };
+  assert.equal((await mac.call('save_note_source', { ...edit, settings: {} })).errorCode, 'WRITE_OUTSIDE_ALLOWED_FOLDERS');
+  delete win.settings.vault_write_policies;
+  assert.equal((await mac.call('save_note_source', edit)).action, 'edited');
+  assert.equal((await mac.call('read_note_source', { vault, path: file })).source, content);
+  assert.ok(mac.frames.some(f => f.data.op === 'pull'));
+  assert.equal((await mac.call('save_note_source', edit)).errorCode, 'WRITE_CONFLICT');
+  assert.equal(await fs.readFile(target, 'utf8'), content);
+  assert.match(await fs.readFile(path.join(mac.vault, file), 'utf8'), /^# Mac/);
+  const key = crypto.randomUUID();
+  assert.equal((await mac.call('write_note', { vault, path: 'New.md', mode: 'create', content: '', idempotencyKey: key })).path, 'New.md');
+  assert.ok(existsSync(path.join(win.vault, 'New.md')));
+  win.settings.custom_vaults.shift();
+  assert.equal((await mac.call('read_note_source', { vault, path: file })).errorCode, 'SHARE_DENIED');
+});
+
+test('a lost daily reply is reconciled once, never resubmitted automatically or redirected locally', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const [{ id: vault }] = await mac.catalog();
+  const args = { vault, date: '2026-11-02', action: 'add-task', content: 'only once', idempotencyKey: crypto.randomUUID() };
+  mac.drop = true;
+  const lost = await mac.call('daily_note', args);
+  assert.equal(lost.errorCode, 'SYNC_RESULT_UNKNOWN');
+  assert.ok(!lost.writeNotCommitted);
+  assert.equal(mac.frames.filter(f => f.data.op === 'send').length, 1);
+  const receipt = await mac.call('write_receipt', { vault, method: 'daily_note', idempotencyKey: args.idempotencyKey });
+  assert.equal(receipt.state, 'saved');
+  await mac.call('daily_note', args);
+  const day = await mac.call('daily_note', { vault, date: args.date, action: 'read' });
+  assert.equal(day.content.match(/only once/g).length, 1);
+  assert.ok(!existsSync(path.join(mac.vault, day.path)));
+  mac.ready = false;
+  assert.equal((await mac.call('daily_note', args)).errorCode, 'SYNC_OFFLINE');
+});
+
+test('temporary paths stay local and reverse access to registered vaults needs no grants', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const dir = path.join(mac.vault, '..', 'Transient');
+  await fs.mkdir(path.join(dir, '.obsidian'), {recursive:true});
+  await fs.writeFile(path.join(dir,'Check.md'), 'reverse-test');
+  const before = structuredClone(mac.settings);
+  const r = await mac.call('add_vault_path', {path:dir, confirmed:true, temporary:true});
+  assert.equal(r.activeVault.path,dir);
+  assert.equal((await mac.call('vault_status')).activeVault.path,mac.vault);
+  assert.equal((await win.catalog()).some(v => v.name === 'Transient'),false);
+  await fs.writeFile(path.join(mac.vault,'Check.md'), 'reverse-test');
+  const [{id:vault}] = await win.catalog();
+  const note = await win.call('read_note_source',{vault,path:'Check.md'});
+  assert.equal(note.source, 'reverse-test');
+  await win.call('save_note_source',{vault,path:'Check.md',content:'verified',expectedRevision:note.revision,expectedMtimeMs:note.mtimeMs});
+  assert.equal(await fs.readFile(path.join(mac.vault,'Check.md'),'utf8'),'verified');
+  assert.equal(await fs.readFile(path.join(dir,'Check.md'),'utf8'),'reverse-test');
+  assert.deepEqual(mac.settings,before);
+});
+
+test('compact search revalidates cached pages with the owner, including revocation', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const body = '---\nextra: ' + 'x'.repeat(2000) + '\n---\n'+('needle used in search results '.repeat(40)+'\n').repeat(10);
+  for (let i = 0; i < 20; i++) await fs.writeFile(path.join(win.vault, i+'.md'), body);
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,query:'needle',limit:20};
+  const full = await win.call('search_notes', {query:'needle',limit:20,refresh:true});
+  const first = await mac.call('search_notes', args);
+  assert.equal(first.results.length,20);
+  assert.equal(first.results[0].matches.length,1);
+  assert.equal(first.results[0].frontmatter,undefined);
+  const cached = await mac.call('search_notes', args);
+  assert.deepEqual(cached, first);
+  const warm = JSON.parse(win.frames.at(-1).data.part);
+  assert.equal(warm.unchanged,true);
+  const sizes = [full, first, warm].map(v=>Buffer.byteLength(JSON.stringify(v)));
+  t.diagnostic('Full, compact and validated result bytes: '+sizes.join(', '));
+  assert.ok(sizes[1] < sizes[0] / 2 && sizes[2] < sizes[1] / 4);
+  const file = first.results[0].path;
+  const current = await mac.call('read_note_source',{vault,path:file});
+  await mac.call('save_note_source',{vault,path:file,content:'changed',expectedRevision:current.revision,expectedMtimeMs:current.mtimeMs});
+  assert.equal((await mac.call('search_notes',args)).results.length,19);
+  await win.localOnly(true);
+  assert.equal((await mac.call('search_notes',args)).errorCode,'SHARE_DENIED');
+});
+
+test('remote media checks every chunk, retries a lost read and aborts on revision changes', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const bytes = Buffer.alloc(136731,0xfa);
+  const file = path.join(win.vault,'Notes','photo.png');
+  await fs.writeFile(file,bytes);
+  win.readOnly();
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,path:'Notes/Plan.md',reference:'photo.png'};
+  const parts = [];
+  let revision,offset=0;
+  mac.drop = true;
+  do {
+    const part = await mac.call('read_note_image',{...args,revision,offset});
+    assert.equal(part.offset,offset);
+    assert.ok(part.data.length <= 57344);
+    revision = part.revision;
+    parts.push(part.data);
+    offset=part.nextOffset;
+  } while (offset !== null);
+  assert.equal(parts.length,4);
+  assert.ok(bytes.equals(Buffer.from(parts.join(''),'base64')));
+  assert.equal((await mac.call('read_note_image',{...args,knownRevision:revision})).unchanged,true);
+  await fs.appendFile(file,'!');
+  assert.equal((await mac.call('read_note_image',{...args,revision,offset:43008})).errorCode,'IMAGE_CHANGED');
+});
+
+test('remote document save uses a bounded stream, cancels on revoke and never opens an external app', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const bytes = Buffer.alloc(92233,0x41);
+  await fs.writeFile(path.join(win.vault,'Notes','Sample.pdf'),bytes);
+  win.readOnly();
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,path:'Notes/Sample.pdf'};
+  const ops = [], parts = [];
+  let revoke = false;
+  mac.cindy.library = async request => {
+    ops.push(request.op);
+    if (request.op === 'writeBegin') return {ok:true,streamId:'test'};
+    if (request.op === 'writeChunk') {
+      assert.equal(request.seq,parts.length+1);
+      parts.push(Buffer.from(request.content,'base64'));
+      if (revoke) await win.localOnly(true);
+    }
+    if (request.op === 'saveAs') assert.equal(request.name,'Sample.pdf');
+    return {ok:true,bytes:bytes.length};
+  };
+  const saved = await mac.call('open_note_attachment',args);
+  assert.equal(saved.bytes,bytes.length);
+  assert.deepEqual(ops,['open','writeBegin','writeChunk','writeChunk','writeChunk','writeCommit','saveAs','delete']);
+  assert.ok(Buffer.concat(parts).equals(bytes));
+  assert.equal((await mac.call('open_note_attachment',{vault,path:'bad.exe'})).errorCode,'SHARE_DENIED');
+  ops.length=0;
+  parts.length=0;
+  revoke=true;
+  assert.equal((await mac.call('open_note_attachment',args)).errorCode,'SHARE_DENIED');
+  assert.deepEqual(ops,['open','writeBegin','writeChunk','writeAbort','delete']);
+});
+
+test('conflicting edits can create an idempotent sibling without changing the owner version',async t=>{
+  const [mac,win] = await pairedWorkbenches(t);
+  const [{id:vault}] = await mac.catalog();
+  const args = {vault,path:'Notes/Plan.md',content:'---\r\ntitle: Test\r\n---\r\n\r\nmy draft',idempotencyKey:crypto.randomUUID()};
+  const copy = await mac.call('save_conflict_copy',args);
+  assert.match(copy.path,/^Notes\/Plan \(conflict .+\)\.md$/);
+  assert.equal((await mac.call('save_conflict_copy',args)).path,copy.path);
+  assert.equal((await fs.readFile(path.join(win.vault,copy.path),'utf8')),args.content);
+  assert.match(await fs.readFile(path.join(win.vault,args.path),'utf8'),/^# Windows/);
+  win.readOnly();
+  const [other]=await mac.catalog();
+  assert.equal((await mac.call('save_conflict_copy',{...args,vault:other.id})).errorCode,'VAULT_READ_ONLY');
+});
+
+test('local-only follows a moved registration including nested vaults and preserves the old path', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const { activeVault } = await win.call('vault_status');
+  win.settings.custom_vaults.push(path.join(win.vault, 'Notes'));
+  win.settings.vault_sharing = [{ id: activeVault.id, path: win.settings.custom_vaults[1],
+    localOnly: true, revision: crypto.randomUUID() }];
+  assert.deepEqual(await mac.catalog(), []);
+  await win.localOnly(false);
+  assert.deepEqual((await mac.catalog()).map(v => v.name), ['Vault', 'Notes']);
+});
+
+test('automatic sharing survives restarts, hides overlapping roots and invalidates stale routes', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const [{id:vault}] = await mac.catalog();
+  win.restart();
+  assert.equal((await mac.catalog())[0].id, vault);
+  const args = {vault,path:'Notes/Plan.md'};
+  assert.match((await mac.call('read_note_source',args)).source,/Windows/);
+  win.settings.custom_vaults.push(path.join(win.vault,'Notes'));
+  await win.localOnly(true);
+  win.restart();
+  assert.deepEqual((await mac.catalog()).map(item => item.name), ['Private']);
+  assert.equal((await mac.call('read_note_source',args)).errorCode,'SHARE_DENIED');
+  await win.localOnly(false);
+  const reopened = await mac.catalog();
+  assert.notEqual(reopened[0].id, vault);
+  assert.equal((await mac.call('read_note_source',args)).errorCode,'SHARE_DENIED');
+  const child = (await win.call('remote_devices')).vaults.find(v=>v.path.endsWith('Notes'));
+  await win.localOnly(true,child);
+  assert.deepEqual((await mac.catalog()).map(item => item.name), ['Private']);
+  win.settings.vault_sharing = 'invalid';
+  assert.ok((await mac.call('remote_catalog',{peer:'Windows'})).errorCode);
 });
