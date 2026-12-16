@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.1",
-  "releaseNotes": "修复知识库选择器中文字偏上的问题，让「请选择知识库」和已选库名与两侧图标垂直居中。窄窗口下，较长的知识库名称保持单行显示，不再换行或遮挡下拉箭头。",
+  "version": "1.4.2",
+  "releaseNotes": "移除聊天输入栏下方的 Obsidian 按钮。仍可从侧栏打开知识库，在输入框中用 @ 引用笔记，或将 AI 回复一键保存到 Obsidian。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",
@@ -1448,12 +1448,6 @@
     "host": {
       "views": [
         {
-          "id": "task-capture",
-          "title": "Obsidian 笔记助手",
-          "resourceUri": "ui://obsidian-vault/workbench",
-          "scope": "task"
-        },
-        {
           "id": "reply-capture",
           "title": "一键保存到 Obsidian",
           "resourceUri": "ui://obsidian-vault/workbench",
@@ -1467,13 +1461,6 @@
           "position": "composer.completion",
           "tool": "complete_notes",
           "trigger": "@"
-        },
-        {
-          "id": "composer-quick",
-          "title": "Obsidian",
-          "position": "composer.toolbar",
-          "view": "task-capture",
-          "presentation": "popover"
         },
         {
           "id": "save-ai-message",

@@ -5522,7 +5522,7 @@ $('#btn-insert-draft').onclick = async () => {
     await callTool('cindy.ui.draft', { mode: 'append', text: reference }, 15000);
     setStatus(ui('已将「' + note.title + '」的引用插入输入框。', 'Inserted a reference to ' + note.title + ' from ' + noteVault.name + ' into the draft.'));
   } catch {
-    setStatus(ui('无法插入引用，请从当前对话的 Obsidian 按钮重新打开。', 'Could not insert the reference. Reopen Obsidian from the conversation toolbar.'));
+    setStatus(ui('无法插入引用。请在当前对话的输入框中输入 @，然后选择笔记。', 'Could not insert the reference. Type @ in the chat input and select the note.'));
   } finally {
     draftPending = false;
     updateControls();

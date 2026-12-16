@@ -675,7 +675,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.4.1');
+  assert.equal(manifest.version, '1.4.2');
   assert.equal(manifest.deviceSync, true);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.fileOpener, undefined);
@@ -714,9 +714,16 @@ test('the sidebar has a single Obsidian entry and both pages come from one sourc
   const host = manifest.mcpApps.host;
 
   // Opening the vault yourself is a local matter: the native page is the only entry the reader starts.
-  // The MCP page stays for what happens inside a task (the workbench Cindy opens in the chat, the input box
-  // entry and one-click save).
+  // The MCP page stays for the workbench Cindy opens in the chat and one-click save.
   assert.ok(manifest.mainView);
+  assert.equal(manifest.mainView.open, 'sidebar');
+  assert.equal(manifest.mainView.html, 'ui/local-workbench.html');
+  assert.ok(!host.contributions.some(item => item.position === 'composer.toolbar'));
+  assert.ok(!host.views.some(view => view.id === 'task-capture'));
+  const capture = host.contributions.find(item => item.position === 'message.body' && item.view === 'reply-capture');
+  assert.deepEqual(capture.match.roles, ['assistant']);
+  assert.equal(capture.arguments.mode, 'capture');
+  assert.equal(host.views.find(view => view.id === capture.view).resourceUri, manifest.mcpApps.ui.tools.open_workbench.resourceUri);
   assert.equal(manifest.mainView.title, manifest.name);
   assert.equal(host.contributions.filter((item) => item.position === 'sidebar.navigation').length, 0);
   assert.equal(host.views.filter((view) => view.scope === 'global').length, 0);
@@ -2000,6 +2007,13 @@ test('simulated partner workbench and executor share a vault, guard stale saves 
   assert.equal(first.path, 'Partners/One/Plan.md');
   const second = await call('write_note', { path: 'Plan.md', content: '# Other' }, 'main-2');
   assert.equal(second.path, 'Partners/Two/Plan.md');
+  const completion = require('../obsidian-vault/ghost.json').mcpApps.host.contributions
+    .find(item => item.position === 'composer.completion' && item.trigger === '@');
+  const { items } = await call(completion.tool, { trigger: completion.trigger, query: 'Plan' });
+  assert.deepEqual(Array.from(items, item => item.insertText).sort(), [
+    '[[Partners/One/Plan|Plan]] (Obsidian: Partners/One/Plan.md)',
+    '[[Partners/Two/Plan|Plan]] (Obsidian: Partners/Two/Plan.md)',
+  ]);
   const opened = await call('open_workbench', { path: first.path }, 'main-1');
   assert.equal(opened.companion.id, 'b1');
   assert.equal(opened.status.executionHost, os.hostname());
