@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.2",
-  "releaseNotes": "移除聊天输入栏下方的 Obsidian 按钮。仍可从侧栏打开知识库，在输入框中用 @ 引用笔记，或将 AI 回复一键保存到 Obsidian。",
+  "version": "1.4.3",
+  "releaseNotes": "让 Markdown 加粗更醒目。正文使用「中等」或「偏粗」字重时，笔记、表格、日记和伙伴回复中的中文加粗现在能与正文明显区分。四到六级标题同步加强，正文的字重、颜色和换行不变。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",

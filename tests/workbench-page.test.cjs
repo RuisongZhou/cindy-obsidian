@@ -913,6 +913,57 @@ test('table previews use Obsidian formatting and retain alignment and side inset
   assert.equal(saved, markdown.replace('[[Other\\|Alias]]', '[[Other\\|Alias]] updated'));
 });
 
+test('bold text stays heavier than body text at every weight in notes, tables, and daily notes', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const markdown = [
+    'Plain **bold** text', '', '### Large **bold** heading', '', '#### Small heading', '',
+    '| Key | Value |', '| --- | --- |', '| plain | **cell** |', '',
+  ].join('\n');
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), 'First line\n\n' + markdown);
+    await rpc('daily_note', { action: 'append', content: markdown, timestamp: false });
+  }, `
+    const stroke = element => parseFloat(getComputedStyle(element).webkitTextStrokeWidth);
+    function outlines(root, selectors) {
+      const elements = selectors.map(selector => root.querySelector(selector));
+      if (elements.some(element => !element)) return null;
+      return ['normal', 'medium', 'semibold'].map(weight => {
+        document.querySelector('#font-weight-group button[data-font-weight="' + weight + '"]').click();
+        return elements.map(stroke);
+      });
+    }
+    // Columns: bold in a paragraph, bold in a table, small heading, large heading, bold in a large heading, plain text.
+    // PingFang has no weight above 600, so medium and semibold body text need an outline on bold.
+    function check(rows) {
+      const [normal, medium, semibold] = rows;
+      return normal.every(width => width === 0) &&
+        medium.slice(0, 3).every(width => width > 0) &&
+        semibold.slice(0, 3).every((width, i) => width > medium[i]) &&
+        [medium, semibold].every(row => row.slice(3).every(width => width === 0));
+    }
+    let opened = false;
+    const tick = setInterval(() => {
+      if (!opened) {
+        const rows = outlines(document, ['#doc .cm-line:not(.cm-atomic-h3) > .cm-atomic-strong', '#doc .cm-atomic-table strong',
+          '#doc .cm-atomic-h4', '#doc .cm-atomic-h3', '#doc .cm-atomic-h3 .cm-atomic-strong', '#doc .cm-content']);
+        if (!rows) return;
+        document.body.dataset.boldNote = check(rows) ? 'ok' : JSON.stringify(rows);
+        opened = true;
+        document.querySelector('[data-tab="daily"]').click();
+      } else {
+        const rows = outlines(document, ['#daily-body p strong', '#daily-body td strong',
+          '#daily-body h4', '#daily-body h3', '#daily-body h3 strong', '#daily-body p']);
+        if (!rows) return;
+        document.body.dataset.boldDaily = check(rows) ? 'ok' : JSON.stringify(rows);
+        clearInterval(tick);
+      }
+    }, 50);
+  `);
+  await page.waitFor(/data-bold-note="/);
+  await page.waitFor(/data-bold-daily="/);
+  assert.equal(/data-bold-note="([^"]*)"/.exec(page.dom)[1], 'ok');
+  assert.equal(/data-bold-daily="([^"]*)"/.exec(page.dom)[1], 'ok');
+});
+
 test('open notes refresh table cells and local images after an agent edit', { skip: !chrome && 'no Chrome found' }, async (t) => {
   let edit;
   const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {

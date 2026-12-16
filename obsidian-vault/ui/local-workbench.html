@@ -76,6 +76,9 @@
   --fs-xs: 11.5px;
   --fs-title: 22px;
   --fw-body: 500;
+  /* PingFang stops at 600, so against medium body text Chinese bold is barely heavier.
+     A thin outline makes up the difference without changing glyph widths or line breaks. */
+  --bold-stroke: 0.035em;
   --lh-body: 1.75;
   --reading-inset: clamp(6px, 2.5vw, 16px);
   --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', system-ui, sans-serif);
@@ -85,9 +88,9 @@
   --t-base: 180ms;
 }
 
-[data-font-weight="normal"] { --fw-body: 400; }
+[data-font-weight="normal"] { --fw-body: 400; --bold-stroke: 0em; }
 [data-font-weight="medium"] { --fw-body: 500; }
-[data-font-weight="semibold"] { --fw-body: 600; }
+[data-font-weight="semibold"] { --fw-body: 600; --bold-stroke: 0.045em; }
 [data-line-height="compact"] { --lh-body: 1.55; }
 [data-line-height="relaxed"] { --lh-body: 1.95; }
 
@@ -918,6 +921,14 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
 #doc .cm-editor { background: transparent; }
 #doc .cm-editor.cm-focused { outline: none; }
 #doc .cm-content { padding-inline: 0; font-weight: var(--fw-body); }
+/* Bold text, and the headings that are no larger than body text */
+#doc :is(.cm-atomic-strong, strong), .md strong,
+#doc :is(.cm-atomic-h4, .cm-atomic-h5, .cm-atomic-h6), .md :is(h4, h5, h6) {
+  -webkit-text-stroke: var(--bold-stroke) currentColor;
+}
+/* Larger headings already stand out, and formulas keep their own strokes. */
+#doc :is(.cm-atomic-h1, .cm-atomic-h2, .cm-atomic-h3), .md :is(h1, h2, h3) { --bold-stroke: 0em; }
+:is(#doc, .md) math { -webkit-text-stroke-width: 0; }
 /* Tables in live editor — rounded Precision Craft surface, wraps cleanly in narrow panes */
 #doc .cm-atomic-table {
   padding: 6px 0 8px;
