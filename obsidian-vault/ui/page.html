@@ -26,6 +26,8 @@
   --canvas: var(--color-background-primary, var(--panel-bg, var(--bg-solid)));
   --bg: var(--color-background-primary, var(--surface, var(--bg-solid)));
   --bg2: var(--color-background-secondary, var(--surface-secondary, color-mix(in srgb, var(--fg) 4.5%, var(--bg))));
+  /* Same shade as --bg2, but see-through: the editor draws the selection behind its text. */
+  --bg2-veil: color-mix(in srgb, var(--fg) 4.5%, transparent);
   --surface-elevated: color-mix(in srgb, var(--fg) 3%, var(--bg));
   --surface-glass: color-mix(in srgb, var(--bg) 82%, transparent);
 
@@ -1036,7 +1038,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
   font-family: var(--font-code);
   font-size: 0.9em;
   line-height: 1.58;
-  background: var(--bg2);
+  background: var(--bg2-veil);
   padding-inline: 0.6rem;
 }
 #doc .cm-math-inline {
@@ -1047,7 +1049,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
 #doc .cm-math-inline-source {
   font-family: var(--font-code);
   font-size: 0.9em;
-  background: var(--bg2);
+  background: var(--bg2-veil);
   border-radius: 3px;
   padding: 0 2px;
 }
@@ -1082,6 +1084,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
 }
 .cm-atomic-table-menu-item:hover { background: var(--hover); }
 .cm-atomic-table-menu-sep { margin: 4px 6px; background: var(--line); }
+#doc .cm-atomic-inline-code { background: var(--bg2-veil); }
 #doc .cm-line.cm-atomic-fenced-code { line-height: 1.58; font-weight: 450; color: var(--fg); }
 #doc .cm-atomic-wiki-link {
   text-decoration-color: var(--brand-border);
@@ -1100,15 +1103,16 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
   text-decoration-color: var(--line-strong);
 }
 
-/* YAML Frontmatter block (preserves CM6 line height math) */
+/* YAML Frontmatter block (preserves CM6 line height math).
+   CM6 takes the side edges of every selection from the padding of the first line, so the inset is a border. */
 #doc .cm-frontmatter {
   font-family: var(--font-code);
   font-size: 0.84em;
   line-height: 1.6;
   color: var(--muted);
-  background: var(--bg2);
-  box-shadow: inset 2px 0 0 var(--line-strong);
-  padding-inline: 10px;
+  --rail: var(--line-strong);
+  border-inline: 10px solid transparent;
+  background: var(--bg2-veil) linear-gradient(90deg, var(--rail) 2px, transparent 2px) border-box;
 }
 
 /* Inline #tags */
@@ -1153,7 +1157,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
 #doc .cm-callout[data-callout="tldr"],
 #doc .cm-callout[data-callout="example"] { --callout-color: var(--brand); --callout-bg: var(--brand-tint); }
 #doc .cm-callout[data-callout="quote"],
-#doc .cm-callout[data-callout="cite"] { --callout-color: var(--muted); --callout-bg: var(--bg2); }
+#doc .cm-callout[data-callout="cite"] { --callout-color: var(--muted); --callout-bg: var(--bg2-veil); }
 #doc .cm-callout-head { font-weight: 600; color: var(--fg); }
 #doc .cm-callout-marker {
   margin-right: 0.35em;
@@ -1170,6 +1174,7 @@ body.reading .topbar, body.reading .tabs, body.reading .settings { display: none
   box-decoration-break: clone;
 }
 #doc .cm-ai-line { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--brand) 72%, transparent); }
+#doc .cm-frontmatter.cm-ai-line { --rail: color-mix(in srgb, var(--brand) 72%, transparent); box-shadow: none; }
 #doc .cm-ai-removed {
   margin: 3px 0; padding: 3px 9px; border-radius: var(--r-xs); cursor: pointer;
   font-size: 0.85em; line-height: 1.55;
