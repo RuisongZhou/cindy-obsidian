@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.3",
-  "releaseNotes": "让 Markdown 加粗更醒目。正文使用「中等」或「偏粗」字重时，笔记、表格、日记和伙伴回复中的中文加粗现在能与正文明显区分。四到六级标题同步加强，正文的字重、颜色和换行不变。",
+  "version": "1.4.4",
+  "releaseNotes": "修复选中笔记顶部「---」之间的属性内容时看不到高亮的问题。行内代码、引用块和公式源码同步修复。带属性的笔记中，选区高亮现在与正文左右对齐。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",

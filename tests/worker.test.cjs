@@ -675,7 +675,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.4.3');
+  assert.equal(manifest.version, '1.4.4');
   assert.equal(manifest.deviceSync, true);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.fileOpener, undefined);

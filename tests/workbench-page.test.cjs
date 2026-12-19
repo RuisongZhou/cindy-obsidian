@@ -964,6 +964,46 @@ test('bold text stays heavier than body text at every weight in notes, tables, a
   assert.equal(/data-bold-daily="([^"]*)"/.exec(page.dom)[1], 'ok');
 });
 
+test('the selection shows through properties, inline code, quotes, and math source, and lines up with the text', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const markdown = [
+    '---', 'title: Plan', 'tags:', '  - design', '---', '# Heading', '', 'Text with `code` and $x^2$ inline.', '',
+    '> [!quote] Said', '> Quoted', '', '$$', 'y = 1', '$$', '', 'Last line',
+  ].join('\n');
+  const page = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), markdown);
+  }, `
+    // Cindy themes hand over a solid secondary background.
+    document.documentElement.style.setProperty('--color-background-secondary', '#e8e9e4');
+    const opacity = element => {
+      const canvas = new OffscreenCanvas(1, 1).getContext('2d');
+      canvas.fillStyle = getComputedStyle(element).backgroundColor;
+      canvas.fillRect(0, 0, 1, 1);
+      return canvas.getImageData(0, 0, 1, 1).data[3] / 255;
+    };
+    const tick = setInterval(() => {
+      const content = document.querySelector('#doc .cm-content');
+      if (!content?.querySelector('.cm-frontmatter')) return;
+      content.focus();
+      const range = document.createRange();
+      range.selectNodeContents(content);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      const marks = [...document.querySelectorAll('#doc .cm-selectionBackground')].map(mark => mark.getBoundingClientRect());
+      const parts = ['.cm-frontmatter', '.cm-atomic-inline-code', '.cm-callout', '.cm-math-inline-source', '.cm-math-block-source']
+        .map(selector => content.querySelector(selector));
+      if (!marks.length || parts.some(part => !part)) return;
+      clearInterval(tick);
+      // The selection is painted behind the text, so a solid background would hide it.
+      const hidden = parts.filter(part => opacity(part) > 0.2).map(part => part.className);
+      const text = content.getBoundingClientRect();
+      const edges = [Math.min(...marks.map(mark => mark.left)) - text.left, text.right - Math.max(...marks.map(mark => mark.right))];
+      document.body.dataset.selection = !hidden.length && edges.every(gap => Math.abs(gap) < 1) ? 'ok' : JSON.stringify({ hidden, edges });
+    }, 50);
+  `);
+  await page.waitFor(/data-selection="/);
+  assert.equal(/data-selection="([^"]*)"/.exec(page.dom)[1], 'ok');
+});
+
 test('open notes refresh table cells and local images after an agent edit', { skip: !chrome && 'no Chrome found' }, async (t) => {
   let edit;
   const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
