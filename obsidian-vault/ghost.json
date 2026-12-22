@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.4",
-  "releaseNotes": "修复选中笔记顶部「---」之间的属性内容时看不到高亮的问题。行内代码、引用块和公式源码同步修复。带属性的笔记中，选区高亮现在与正文左右对齐。",
+  "version": "1.4.6",
+  "releaseNotes": "右键点击对话中的本机 .md 文件链接，可以选择用本插件打开。已登记知识库里的笔记会显示在当前任务的右侧栏，需要 Cindy 0.1.200 或更新版本。在 Cindy 里用默认应用打开库内笔记时也会这样打开，可在插件详情的「配置」中关闭。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",
@@ -38,6 +38,15 @@
     "open": "sidebar",
     "side": "right",
     "multiple": true
+  },
+  "taskView": {
+    "title": "Obsidian 笔记",
+    "html": "ui/local-workbench.html"
+  },
+  "fileOpener": {
+    "extensions": [
+      ".md"
+    ]
   },
   "settingsHtml": "settings.html",
   "node": {

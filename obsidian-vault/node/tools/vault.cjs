@@ -14,7 +14,7 @@ const {
 } = require('../lib/companion.cjs');
 const { formatMomentPattern, readDailyNoteConfig } = require('../lib/daily.cjs');
 const { makeError } = require('../lib/errors.cjs');
-const { relativeFolder, resolveSafeVaultTarget, safeRealpath } = require('../lib/paths.cjs');
+const { isPathInsideRoot, relativeFolder, resolveSafeVaultTarget, safeRealpath } = require('../lib/paths.cjs');
 const { listVaultDirectory } = require('../lib/search.cjs');
 const { execFileAsync, executionHostName } = require('../lib/system.cjs');
 const { scanVaultIndex } = require('../lib/vault-index.cjs');
@@ -42,6 +42,18 @@ const handlers = {
       throw makeError('NOT_AN_OBSIDIAN_VAULT', '这个文件夹里没有 .obsidian，不是 Obsidian 知识库。其他文件夹请在知识库所在电脑上用「添加知识库」选择。');
     }
     return { path: real, name: path.basename(real) };
+  },
+
+  // Which registered vault a file on this computer belongs to. Nested vaults: the innermost wins.
+  async locate_note(params = {}) {
+    const file = typeof params.file === 'string' && path.isAbsolute(params.file) ? safeRealpath(params.file) : null;
+    const vault = file && discoverVaults(params.settings)
+      .filter((item) => item.exists && isPathInsideRoot(item.path, file))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+    if (!vault) return { note: null };
+    const notePath = path.relative(vault.path, file).split(path.sep).join('/');
+    resolveSafeVaultTarget(vault.path, notePath, { mustExist: true });
+    return { note: { vault: vault.id, path: notePath } };
   },
 
   async inspect_vault_write_policy(params = {}) {

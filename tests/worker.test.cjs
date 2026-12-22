@@ -675,10 +675,14 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.4.4');
+  assert.equal(manifest.version, '1.4.6');
   assert.equal(manifest.deviceSync, true);
   assert.equal(manifest.launch, 'resident');
-  assert.equal(manifest.fileOpener, undefined);
+  assert.deepEqual(manifest.fileOpener, { extensions: ['.md'] });
+  assert.equal(manifest.taskView.html, manifest.mainView.html);
+  // Opening a file never asks anything, so the plugin has no use for host dialogs.
+  assert.equal(manifest.confirm, undefined);
+  assert.equal(manifest.form, undefined);
   assert.ok(manifest.mcpApps.host.settings.every((setting) => setting.id !== 'md_open_prompt'));
   assert.ok(manifest.description.length > 0 && manifest.description.length <= 300);
   assert.ok(manifest.whenToUse.length > 0 && manifest.whenToUse.length <= 300);
@@ -911,13 +915,35 @@ test('the host-resolved partner sets default folders', async () => {
   assert.deepEqual(dispatched.slice(dispatchedBefore).map((call) => call.method).filter((method) => method !== 'resolve_companion_folders'), ['check_folder']);
   folderRulesDown = false;
 
-  // Old settings and delayed file-open events must not bring the removed opener back.
-  settings = { ...settings, md_open_prompt: true };
+  // Hosts without a workbench channel or task tabs still get an answer, so Cindy opens the file as usual.
   const callsBeforeOpen = dispatched.length;
-  const messagesBeforeOpen = sent.length;
-  await listener({ type: 'event', name: 'open-file', requestId: 'old-open', data: { path: '/outside.md' } });
+  await listener({ type: 'event', name: 'open-file', requestId: 'old-host', data: { path: '/outside.md' } });
   assert.equal(dispatched.length, callsBeforeOpen);
-  assert.equal(sent.length, messagesBeforeOpen);
+  assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify({ type: 'file-open-result', requestId: 'old-host', ok: false }));
+});
+
+test('a file is matched to the innermost registered vault, and only when the workbench may open it', async (t) => {
+  const { fixture, vault, vaultId, request } = await confirmationFixture(t, 'obsidian-locate-');
+  const inner = path.join(vault, 'Inner');
+  const sibling = vault + '-other';
+  for (const folder of [path.join(vault, '日 记'), inner, path.join(vault, '.obsidian'), sibling]) await fs.mkdir(folder);
+  const files = ['日 记/今天.MD', 'Inner/Deep.md', '.obsidian/hidden.md'];
+  for (const file of files) await fs.writeFile(path.join(vault, file), '# x\n');
+  await fs.writeFile(path.join(sibling, 'Near.md'), '# x\n');
+  await fs.symlink(vault, path.join(fixture, 'link'));
+  const locate = (file, vaults = [vault]) => request('locate_note', { file, settings: { custom_vaults: vaults } });
+
+  assert.deepEqual(await locate(path.join(vault, files[0])), { note: { vault: vaultId, path: files[0] } });
+  assert.deepEqual(await locate(path.join(fixture, 'link', files[0])), { note: { vault: vaultId, path: files[0] } });
+  assert.deepEqual((await locate(path.join(vault, files[1]))).note, { vault: vaultId, path: files[1] });
+  const nested = (await locate(path.join(vault, files[1]), [vault, inner])).note;
+  assert.equal(nested.path, 'Deep.md');
+  assert.notEqual(nested.vault, vaultId);
+
+  for (const file of [path.join(sibling, 'Near.md'), path.join(vault, 'Missing.md'), 'Inner/Deep.md', undefined]) {
+    assert.deepEqual(await locate(file), { note: null }, String(file));
+  }
+  assert.equal(await locate(path.join(vault, files[2])), 'PROTECTED_PATH');
 });
 
 // Stands in for the official Obsidian CLI: answers from `responses`, records every call in `log`.

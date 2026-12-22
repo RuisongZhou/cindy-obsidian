@@ -12,10 +12,13 @@ export class LocalWorkbench {
   #settingsChannel = new BroadcastChannel('obsidian-vault');
   #pending = new Map();
   #context = { locale: navigator.language };
+  // Set only when the workbench is a task's own tab.
+  #session = new URLSearchParams(location.search).get('session');
 
   constructor() {
     this.#channel.onmessage = ({ data }) => {
       if (data?.kind === 'result') this.#pending.get(data.id)?.(data.result);
+      else if (data?.kind === 'open-note' && this.#session && data.session === this.#session) this.onhandednote?.();
     };
     this.#settingsChannel.onmessage = ({ data }) => {
       if (data?.type === 'settings-changed') void this.#loadPreferences();
@@ -43,6 +46,17 @@ export class LocalWorkbench {
       } catch (error) {
         if (attempt === 9) throw error;
       }
+    }
+  }
+
+  // The note this tab was opened for, or null. Each note is handed over once.
+  async takeHandedNote() {
+    if (!this.#session) return null;
+    try {
+      const result = await this.callServerTool({ name: 'take_handed_note', arguments: { session: this.#session } }, { timeout: 5000 });
+      return result?.structuredContent?.note ?? null;
+    } catch {
+      return null;
     }
   }
 

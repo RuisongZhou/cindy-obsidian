@@ -607,11 +607,49 @@ async function registerVault(callId, picked, reply = sendSuccess) {
   await reply(callId, '已添加并切换默认知识库为：' + (picked.name || picked.path), data);
 }
 
+// Notes waiting for the workbench tab of their task, keyed by task id. The tab collects its
+// note when it loads, or straight away if it is already open.
+const HANDED_NOTE_TTL_MS = 60000;
+const handedNotes = new Map();
+let workbenchChannel;
+
+function takeHandedNote(session) {
+  const handed = handedNotes.get(session);
+  handedNotes.delete(session);
+  return handed && Date.now() - handed.at < HANDED_NOTE_TTL_MS ? handed.note : null;
+}
+
+// Shows a local .md file in the workbench beside the current task. Returns false, without
+// showing anything, for files outside the registered vaults so Cindy keeps its usual handling.
+async function openFileInWorkbench(file) {
+  if (typeof file !== 'string' || !workbenchChannel || typeof cindy.taskView !== 'function') return false;
+  const settings = includeTemporary(await getSettings(true), temporaryVaults.values());
+  const located = await cindy.node.request({ method: 'locate_note', params: { file, settings }, timeoutMs: 8000 });
+  const note = located?.ok && located.result?.note;
+  if (!note) return false;
+  const task = await cindy.taskView({ peek: true });
+  if (!task?.ok) return false;
+  handedNotes.set(task.sessionId, { note, at: Date.now() });
+  const opened = await cindy.taskView({ sessionId: task.sessionId });
+  if (!opened?.ok) {
+    handedNotes.delete(task.sessionId);
+    return false;
+  }
+  workbenchChannel.postMessage({ kind: 'open-note', session: task.sessionId });
+  return true;
+}
+
 async function handleHostMessage(msg, send) {
   const replySuccess = (id, summary, data) => sendSuccess(id, summary, data, send);
   const replyError = (id, message, code, writeNotCommitted) => sendToolError(id, message, code, writeNotCommitted, send);
   if (msg?.type === 'event' && msg.name === 'card-action') {
     await handleCardAction(msg).catch(() => {});
+    return;
+  }
+  if (msg?.type === 'event' && msg.name === 'open-file') {
+    // Always answer: without a reply Cindy waits until its deadline.
+    const ok = await openFileInWorkbench(msg.data?.path).catch(() => false);
+    await cindy.send({ type: 'file-open-result', requestId: msg.requestId, ok });
     return;
   }
   if (!msg || msg.type !== 'tool-call') return;
@@ -1389,11 +1427,16 @@ const localWorkbenchTools = new Set([
 ]);
 try {
   const channel = new BroadcastChannel('obsidian-local-workbench-v1');
+  workbenchChannel = channel;
   channel.onmessage = ({ data }) => {
     if (!data || data.kind !== 'request' || typeof data.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(data.id)) return;
     const respond = (result) => channel.postMessage({ kind: 'result', id: data.id, result });
     if (data.tool === 'ping') {
       respond({ structuredContent: { ready: true } });
+      return;
+    }
+    if (data.tool === 'take_handed_note') {
+      respond({ structuredContent: { note: takeHandedNote(data.args?.session) } });
       return;
     }
     const { tool } = data;

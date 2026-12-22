@@ -3,6 +3,7 @@
   "description": "Cindy で Obsidian ノートを検索・引用・編集し、リンクの閲覧、デイリーノートの記録、会話の保存、Canvas の編集ができます。サイドバーから同じアカウントの別のパソコンの保管庫も開けます。",
   "whenToUse": "ローカルの Obsidian ボールトでフォルダー一覧、ノート検索・閲覧、作成・編集・文字列置換・ゴミ箱移動、タグやフロントマター管理、デイリーノート記録、リンク・孤立ノート分析、Canvas 編集、またはワークベンチや Obsidian アプリ起動を行うときに使用します。",
   "mainView": { "title": "Obsidian ボールト" },
+  "taskView": { "title": "Obsidian ノート" },
   "tools": {
     "vault_status": {
       "description": "登録済みボールト一覧、書き込みルール、Obsidian CLI の状態、選択中ボールトの概要統計（ノート数・リンク数・未完了タスク・主要タグ・最近のノート）を確認します。パートナーの会話では、そのパートナー専用フォルダー（summary.defaultFolder）も返します。タグ一覧全体は list_tags を使用してください。"
