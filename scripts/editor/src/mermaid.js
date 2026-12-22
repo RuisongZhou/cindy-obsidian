@@ -159,15 +159,17 @@ async function renderImage(mermaid, source, colorScheme, generation) {
   }
   if (generation !== loaderGeneration) throw new MermaidStaleError();
 
-  const root = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement;
-  if (root.localName !== 'svg' || root.namespaceURI !== 'http://www.w3.org/2000/svg') {
+  // Strict mode returns HTML text, where labels may hold an unclosed <br> or a named entity such as &nbsp;.
+  // An SVG image has to be well-formed XML, so read it as HTML in an inert document and write it back as XML.
+  const root = new DOMParser().parseFromString(svg, 'text/html').body.firstElementChild;
+  if (root?.localName !== 'svg' || root.namespaceURI !== 'http://www.w3.org/2000/svg') {
     throw new Error('Mermaid did not return a valid SVG');
   }
   const [, , width, height] = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
   const image = {
     // Use the browser's SVG image mode. Diagram markup and links never become
     // interactive elements of the workbench document.
-    src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg),
+    src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(root)),
     width,
     height,
     title: root.querySelector('title')?.textContent,

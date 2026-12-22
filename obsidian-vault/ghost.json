@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.4",
-  "releaseNotes": "修复选中笔记顶部「---」之间的属性内容时看不到高亮的问题。行内代码、引用块和公式源码同步修复。带属性的笔记中，选区高亮现在与正文左右对齐。",
+  "version": "1.4.5",
+  "releaseNotes": "修复 Mermaid 图的节点或连线文字包含换行时无法显示的问题。\\n、<br> 和 <br/> 三种换行写法现在都能正常显示。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",

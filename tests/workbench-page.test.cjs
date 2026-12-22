@@ -558,6 +558,37 @@ test('Mermaid diagrams fit narrow panes, resize, and fall back to source in ever
   assert.equal(saveRequests, 0, 'viewing and editing focus do not change the Markdown');
 });
 
+test('Mermaid labels with line breaks and HTML entities render as diagrams', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  // Mermaid returns HTML text: an unclosed <br> or a named entity is not valid in the XML an SVG image needs.
+  const diagrams = [
+    ['~~~mermaid', 'flowchart TB', '  subgraph RT["平台层"]', '    REG["Service Registry\\n注册·发现·版本"]',
+      '    CTRL["调用控制面\\n身份·权限·租约"]', '    REG --> CTRL', '  end',
+      '  CTRL -.->|"注册/能力\\n版本声明"| REG', '~~~'],
+    ['```mermaid', 'flowchart LR', 'A["First<br>Second"] --> B["Third<br/>Fourth"]', '```'],
+    ['```mermaid', 'flowchart LR', 'A["Wide&nbsp;gap"] --> B["R&amp;D"]', '```'],
+  ].map((lines) => lines.join('\n'));
+  const note = '# Plan\n\n' + diagrams.join('\n\n') + '\n';
+  const page = await openInChrome(t, chrome, async ({ vault }) => {
+    await fs.writeFile(path.join(vault, 'Plan.md'), note);
+  }, `
+    const tick = setInterval(() => {
+      const previews = [...document.querySelectorAll('#doc .cm-editor .mermaid-preview')];
+      if (previews.length !== 3 || previews.some((item) => !item.querySelector('img')?.naturalWidth && !item.querySelector('.mermaid-error'))) return;
+      clearInterval(tick);
+      document.body.dataset.mermaidLabels = previews.map((item) => {
+        const image = item.querySelector('img');
+        if (!image) return 'source';
+        const svg = new DOMParser().parseFromString(decodeURIComponent(image.src.split(',')[1]), 'image/svg+xml');
+        if (svg.querySelector('parsererror')) return 'invalid';
+        const breaks = [...svg.querySelectorAll('foreignObject')].filter((label) => label.querySelector('br')).length;
+        return breaks + (svg.documentElement.textContent.includes('Wide\\u00a0gap') ? '+entity' : '');
+      }).join(',');
+    }, 100);
+  `);
+  await page.waitFor(/data-mermaid-labels="[^"]+"/);
+  await page.waitFor(/data-mermaid-labels="3,2,0\+entity"/, 0);
+});
+
 test('notes without Mermaid skip mermaid-vendor and real MCP page.html falls back with live locale updates', { skip: !chrome && 'no Chrome found' }, async (t) => {
   const plainPage = await openInChrome(t, chrome, async ({ vault }) => {
     await fs.writeFile(path.join(vault, 'Plan.md'), '# Plan\n\nPlain Markdown without diagrams.\n');
