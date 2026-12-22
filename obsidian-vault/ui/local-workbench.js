@@ -2657,6 +2657,29 @@ async function openNote(target, { edit = false } = {}) {
   if (seq === previewRequest) reportError(failure, '无法读取这篇笔记，请刷新后重试。', 'Could not read this note. Refresh and try again.');
 }
 
+// A file link in the chat was opened with this plugin.
+let handedNoteReady = false;
+async function openHandedNote() {
+  const note = await app.takeHandedNote?.();
+  if (!note) return;
+  if (pickerPending || writePending) {
+    setStatus(ui('工作台正在处理其他操作，完成后请重新打开这篇笔记。', 'The workbench is busy. Open the note again when it has finished.'));
+    return;
+  }
+  if (statusPending || vault?.id !== note.vault) {
+    if (doc && !await settleDoc(doc)) {
+      setStatus(ui('这篇笔记还有没保存成功的修改，先处理好再打开别的笔记。', 'This note has changes that were not saved. Deal with them before opening another note.'));
+      return;
+    }
+    if (!await refreshStatus(note.vault)) return;
+  }
+  await openNote(note.path);
+}
+app.onhandednote = () => {
+  // Until the page has started, startup below collects the note itself.
+  if (handedNoteReady) void openHandedNote();
+};
+
 const dailyDrafts = new Map();
 let localVaults = [];
 let devices = { peers: [], vaults: [] };
@@ -3725,7 +3748,9 @@ try {
     initialized = true;
     const input = app.getHostContext()?.cindy?.input ?? {};
     if (input.mode) showTab(input.mode);
-    if (await refreshStatus(input.vault)) {
+    const note = await app.takeHandedNote?.();
+    if (await refreshStatus(note?.vault ?? input.vault)) {
+      if (note) void openNote(note.path);
       void autoSaveReply();
       void loadCompanion();
       if (input.query) {
@@ -3735,6 +3760,8 @@ try {
       if (activeTab === 'daily') await loadDaily();
     }
   }
+  handedNoteReady = true;
+  void openHandedNote();
   if (pendingWrite) void checkWriteReceipt();
 } catch {
   setStatus(ui('无法连接 Cindy，请重新打开工作台。', 'Could not connect to Cindy. Reopen the workbench and try again.'));

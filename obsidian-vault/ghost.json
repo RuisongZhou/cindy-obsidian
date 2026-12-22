@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.5",
-  "releaseNotes": "修复 Mermaid 图的节点或连线文字包含换行时无法显示的问题。\\n、<br> 和 <br/> 三种换行写法现在都能正常显示。",
+  "version": "1.4.6",
+  "releaseNotes": "右键点击对话中的本机 .md 文件链接，可以选择用本插件打开。已登记知识库里的笔记会显示在当前任务的右侧栏，需要 Cindy 0.1.200 或更新版本。在 Cindy 里用默认应用打开库内笔记时也会这样打开，可在插件详情的「配置」中关闭。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",
@@ -38,6 +38,15 @@
     "open": "sidebar",
     "side": "right",
     "multiple": true
+  },
+  "taskView": {
+    "title": "Obsidian 笔记",
+    "html": "ui/local-workbench.html"
+  },
+  "fileOpener": {
+    "extensions": [
+      ".md"
+    ]
   },
   "settingsHtml": "settings.html",
   "node": {

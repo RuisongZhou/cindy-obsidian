@@ -2011,3 +2011,132 @@ test('overlapping saves expose both texts and keep the other editor’s version 
   await page.waitFor(/data-two-versions="ok"/);
   assert.equal(await fs.readFile(file,'utf8'), 'other device version');
 });
+
+// Runs the plugin's own main.js next to the pages it opens. Only the Cindy host is simulated.
+test('a file link opens its note in the tab of the current task, whether or not the tab is already open', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const fixture = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-file-link-')));
+  const home = path.join(fixture, 'home');
+  const [first, second] = ['first', 'second'].map((name) => path.join(fixture, name));
+  for (const folder of [home, first, second]) await fs.mkdir(folder);
+  await fs.writeFile(path.join(first, 'One.md'), 'body of one');
+  await fs.writeFile(path.join(second, 'Two.md'), 'body of two');
+  await fs.writeFile(path.join(fixture, 'Outside.md'), 'not in a vault');
+
+  const child = spawn(process.execPath, [worker], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_STATE_HOME: home },
+  });
+  const exited = once(child, 'exit');
+  const replies = new Map();
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    const response = JSON.parse(line);
+    replies.get(response.id)?.(response);
+    replies.delete(response.id);
+  });
+  let next = 0;
+  let report;
+  const reported = new Promise((resolve) => { report = resolve; });
+  const harness = `<!doctype html><body><script>
+    const SESSION = 'task-1';
+    const listeners = [];
+    const replies = new Map();
+    window.dialogs = 0;
+    const tab = (session) => document.querySelector('iframe[data-session="' + session + '"]');
+    function openTab(session) {
+      const frame = document.createElement('iframe');
+      frame.dataset.session = session;
+      frame.style = 'width:600px;height:500px';
+      frame.src = '/ui/local-workbench.html?session=' + session;
+      document.body.append(frame);
+    }
+    window.cindy = {
+      onHostMessage: (listener) => listeners.push(listener),
+      send: async (message) => { replies.get(message.requestId)?.(message.ok); },
+      confirm: async () => { window.dialogs++; }, form: async () => { window.dialogs++; },
+      taskView: async ({ peek, sessionId } = {}) => {
+        if (peek) return { ok: true, sessionId: SESSION };
+        if (!tab(sessionId)) openTab(sessionId);
+        return { ok: true, sessionId };
+      },
+      node: { request: async ({ method, params }) =>
+        (await fetch('/worker', { method: 'POST', body: JSON.stringify({ method, params }) })).json() },
+    };
+    const openFile = (path) => new Promise((resolve) => {
+      const requestId = crypto.randomUUID();
+      replies.set(requestId, resolve);
+      for (const listener of listeners) listener({ type: 'event', name: 'open-file', requestId, data: { path } });
+    });
+    const text = (session) => tab(session)?.contentDocument?.querySelector('#doc .cm-content')?.textContent ?? '';
+    async function waitFor(check, what) {
+      for (let i = 0; i < 250; i++) { if (check()) return; await new Promise((done) => setTimeout(done, 40)); }
+      throw new Error('Timed out: ' + what + ' | ' + text(SESSION) + ' | ' + tab(SESSION)?.contentDocument?.querySelector('#status')?.textContent);
+    }
+  </script><script src="/main.js"></script><script>
+    (async () => {
+      const [one, two, outside] = ${JSON.stringify([path.join(first, 'One.md'), path.join(second, 'Two.md'), path.join(fixture, 'Outside.md')])};
+      openTab('task-2');
+      if (await openFile(outside) !== false || tab(SESSION)) throw new Error('A file outside the vaults was taken over');
+      // The tab is not open yet, and the note is not in the default vault.
+      if (await openFile(two) !== true) throw new Error('The note was refused');
+      await waitFor(() => text(SESSION).includes('body of two'), 'first note');
+      // An edit still waiting to be saved survives moving to a note in another vault.
+      const frame = tab(SESSION);
+      frame.contentWindow.focus();
+      frame.contentDocument.querySelector('#doc .cm-content').focus();
+      frame.contentDocument.execCommand('insertText', false, 'edited ');
+      await waitFor(() => text(SESSION).includes('edited'), 'edit');
+      if (await openFile(one) !== true) throw new Error('The second note was refused');
+      await waitFor(() => text(SESSION).includes('body of one'), 'second note');
+      // Two links in quick succession end on the last one.
+      await Promise.all([openFile(one), openFile(two)]);
+      await waitFor(() => text(SESSION).includes('body of two'), 'last of two notes');
+      if (document.querySelectorAll('iframe').length !== 2) throw new Error('A second tab was opened');
+      if (text('task-2')) throw new Error('The tab of another task moved');
+      if (window.dialogs) throw new Error('A host dialog was shown');
+      return 'pass';
+    })().catch((error) => String(error)).then((body) => fetch('/result', { method: 'POST', body }));
+  </script></body>`;
+
+  const server = http.createServer(async (request, response) => {
+    const { pathname } = new URL(request.url, 'http://x');
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const json = (value) => response.setHeader('content-type', 'application/json').end(JSON.stringify(value));
+    if (pathname === '/result') { report(body); response.end(); return; }
+    if (pathname === '/harness.html') { response.setHeader('content-type', 'text/html').end(harness); return; }
+    if (pathname === '/wake') { json({}); return; }
+    if (pathname === '/kv') { json({ custom_vaults: [first, second], default_vault: first }); return; }
+    if (pathname === '/worker') {
+      const id = ++next;
+      const answer = await new Promise((resolve) => {
+        replies.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, ...JSON.parse(body) }) + '\n');
+      });
+      json(answer.error ? { ok: false, message: answer.error.message, data: answer.error.data } : { ok: true, result: answer.result });
+      return;
+    }
+    const file = pathname === '/main.js' ? path.join(ui, '../main.js') : pathname.startsWith('/ui/') && path.join(ui, path.basename(pathname));
+    if (!file || !existsSync(file)) { response.statusCode = 404; response.end(); return; }
+    response.setHeader('content-type', file.endsWith('.js') ? 'text/javascript' : 'text/html').end(await fs.readFile(file));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const browser = spawn(chrome, [
+    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--user-data-dir=' + path.join(fixture, 'chrome'),
+    `http://127.0.0.1:${server.address().port}/harness.html`,
+  ], { stdio: 'ignore' });
+  const closed = once(browser, 'exit');
+  t.after(async () => {
+    browser.kill();
+    await closed;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    child.stdin.end();
+    await exited;
+    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const timeout = new Promise((resolve) => setTimeout(resolve, 45000, 'No result from the browser').unref());
+  assert.equal(await Promise.race([reported, timeout]), 'pass');
+  assert.match(await fs.readFile(path.join(second, 'Two.md'), 'utf8'), /edited/);
+  assert.equal(await fs.readFile(path.join(first, 'One.md'), 'utf8'), 'body of one');
+});
