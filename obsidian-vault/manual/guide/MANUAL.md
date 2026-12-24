@@ -1,12 +1,12 @@
 # Obsidian 知识库插件编排手册
 
-插件通过本机 Markdown 索引直接读写已登记的 Obsidian 知识库，无需启动 Obsidian。
+插件通过本机 Markdown 索引直接读写已登记的 Obsidian 知识库，无需启动 Obsidian。同账号其他电脑上的知识库，用 `ghost_call` 带 `device` 调用那台电脑上的本插件，见第 2 节第 5 条。
 
 ## 1. 工具选用速查表（一件事一个首选入口）
 
 | 任务意图 | 首选工具 | 说明与边界 |
 | :--- | :--- | :--- |
-| 摸底知识库、查写入规则/收件箱/日记配置 | `vault_status` | 首次进库先调用，返回 `writePolicy`、统计摘要与近期修改笔记 |
+| 摸底知识库、查写入规则/收件箱/日记配置 | `vault_status` | 首次进库先调用，返回 `writePolicy`、统计摘要与近期修改笔记；其他电脑在线时还返回 `otherComputers` |
 | 按文件夹浏览目录树或非 `.md` 文件 | `list_files` | 仅扫目录元数据，支持 `folder`/`depth`/`extension` |
 | 按关键词、目录、标签或属性检索笔记 | `search_notes` | 返回相关性排序、游标 `nextCursor` 及正文命中行列 |
 | 统计全库所有标签与使用频次 | `list_tags` | 覆盖 Frontmatter 与正文 `#标签`，支持 `prefix` 前缀过滤 |
@@ -30,11 +30,16 @@
 
 1. **仅限已登记 Vault 访问**：工具只访问 `obsidian.json` 中已注册或用户在工作台「添加知识库」亲选的目录，拦截 `.obsidian`/`.git`/`.trash` 与符号链接。用户明确指定另一库时，传其 ID 或精确路径。
 2. **尊重按库写入规则**：`vault_status` 返回当前库的 `writePolicy`。`readOnly: true` 禁止所有写入与移入回收站；`writeFolders: null` 表示全库可写，空数组表示全库禁写，目录数组只允许对应目录及子目录。遇到 `VAULT_READ_ONLY` 或 `WRITE_OUTSIDE_ALLOWED_FOLDERS` 时如实向用户报告，不要绕过。
-3. **伙伴专属文件夹**：在伙伴的主对话中，`vault_status` 返回 `summary.companion` 与 `summary.defaultFolder`。`write_note` 的 `create` 若只给文件名或路径在收件箱下，会自动放进该伙伴的文件夹，结果带 `redirectedFrom`；明确写了其他目录时保持原路径。其他写入模式不改路径。伙伴文件夹由用户在工作台「伙伴专属文件夹」中设置，模型无需也不能自行传入。
+3. **伙伴专属文件夹**：在伙伴的主对话中，`vault_status` 返回 `summary.companion` 与 `summary.defaultFolder`，两者只适用于当前电脑上的知识库。`write_note` 的 `create` 若只给文件名或路径在收件箱下，会自动放进该伙伴的文件夹，结果带 `redirectedFrom`；明确写了其他目录时保持原路径。其他写入模式不改路径。伙伴文件夹由用户在工作台「伙伴专属文件夹」中设置，模型无需也不能自行传入。
 4. **非破坏性编辑与确认卡片**：
    - `write_note` 的追加、前置与章节编辑自动识别 ``` 与 ~~~ 代码围栏，绝不误切代码块内的 `#` 注释，并在未传 `frontmatter` 时逐字节保留原 YAML Frontmatter；
    - `write_note(mode="overwrite")`、`delete_note` 以及 `canvas_ops(action="overwrite")` 对已有文件**不会当场执行**：工具核验目标后在对话里放出确认卡片，返回 `status: "awaiting_confirmation"`、`committed: false` 和 `confirmationId`。此时要如实告诉用户“尚未执行，请在你正在用的设备上点卡片”，不要说已经完成，不要重复调用同一操作，也不要用任何方式替用户点击。用户说点过了，或后续步骤依赖结果时，调用 `confirmation_status({ confirmationId })`：只有 `state: "done"` 表示已执行；`pending` 表示还没点；`cancelled` 要尊重取消；`expired`（10 分钟）和 `failed`（例如确认期间文件被改过）没有做任何修改，需要时先征得用户同意再重新发起；`unconfirmed` 要先核对目标文件。有多个待确认操作时逐个说明。
 5. **跨电脑调用**（`ghost_call` 带 `device`，需要 Cindy 0.1.204 或更新版本）：
+   - 找知识库：先看当前电脑的 `vault_status`。里面没有用户要的库，而 `otherComputers.online` 大于 0 时，用 `ghost_list` 查看 `remote_ghosts` 中哪些电脑启用了本插件，再带 `device` 调用那里的 `vault_status`。多台电脑有同名库、用户又没有指明时，列出来请用户选，不要自行决定写到哪里；
+   - Cindy 只允许用户本人发消息的那一轮跨电脑调用插件。定时任务、其他任务转来的消息，以及工作台「问伙伴」发来的消息，都会得到 `PERMISSION_DENIED`。如实告诉用户，请他在对话里直接说一句，不要改用其他途径；
+   - 伙伴署名：在伙伴的主对话中，当前电脑的 `vault_status` 会返回 `otherComputers.callerTicket`，30 分钟内有效。带 `device` 调用 `write_note`、`replace_in_note`、`manage_tags`、`daily_note` 时原样传入，新笔记按第 3 条存进伙伴在那台电脑上的文件夹，修改记录署伙伴的名字。普通对话没有这个值，不用传，署名是 Cindy；
+   - 返回 `CALLER_TICKET_INVALID` 表示没有写入。重新调用当前电脑的 `vault_status` 换一个再试一次；仍然失败时告诉用户。不带 `callerTicket` 写入会失去伙伴文件夹和署名，要先征得用户同意；
+   - 写入结果的 `changedBy` 是修改记录中的署名。没有这一项，说明那台电脑的插件早于 1.5.0，请告诉用户这次没有留下署名，更新那台电脑后才会有；
    - 设为「仅本机可用」的知识库及与它重叠的目录不会列出，也不能读写，返回 `VAULT_LOCAL_ONLY`。那台电脑的默认库是私有库时，须用 `vault` 指定其他库。如实告诉用户，不要改用其他途径读取；
    - 移入回收站、整篇覆盖和整板替换返回 `awaiting_confirmation` 且 `cardShown: false` 时，卡片还没有出现。立即在当前电脑上调用 `show_remote_confirmation({ device, confirmationId })`，这次 `ghost_call` 不带 `device`，工具参数里的 `device` 填原调用的设备 ID。用户点击后由那台电脑执行；
    - 之后查询 `confirmation_status` 时，`ghost_call` 仍带原来的 `device`；

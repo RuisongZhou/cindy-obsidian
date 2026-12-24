@@ -68,8 +68,26 @@ if (settingsChannel) {
     if (ev.data && ev.data.type === 'settings-changed') {
       cachedSettings = null;
       cachedSettingsAt = 0;
+    } else if (ev.data?.type === 'check-default-vault' && typeof ev.data.value === 'string') {
+      const { id, value } = ev.data;
+      void defaultVaultProblem(value).then((problem) => {
+        settingsChannel.postMessage({ type: 'default-vault-checked', id, problem });
+      });
     }
   };
+}
+
+// The settings page asks this before saving a default vault. The worker looks the value up exactly as it
+// does for a tool call that names no vault. Anything but a clear "no such vault" counts as no problem.
+async function defaultVaultProblem(value) {
+  try {
+    const settings = { ...await getSettings(true), default_vault: value };
+    const res = await cindy.node.request({ method: 'inspect_vault_write_policy', params: { settings }, timeoutMs: 8000 });
+    const code = res?.ok ? '' : res?.data?.errorCode;
+    return code === 'VAULT_NOT_REGISTERED' || code === 'VAULT_AMBIGUOUS' ? code : '';
+  } catch {
+    return '';
+  }
 }
 
 function serializeWrite(operation) {
@@ -124,15 +142,81 @@ async function companionForSession(sessionId, forSave = false) {
   return value;
 }
 
-// Who is making an edit, for the change log: the partner whose conversation it is, or Cindy. Only calls
-// the host minted a session for count: the workbench's own saves are the reader's, and nothing the model
-// writes into the arguments can claim to be somebody else.
-async function changeActor(sessionContext, msg) {
-  const session = sessionContext?.session_id;
-  if (msg?.localWorkbench === true || typeof session !== 'string' || !session) return null;
-  const partner = await companionForSession(session);
-  return partner ? { kind: 'partner', id: partner.id, name: partner.name } : { kind: 'agent' };
+// Who is making an edit, for the change log and for a partner's own folder: the partner whose conversation it
+// is, or Cindy. Saves from the workbench are the reader's and have no author. Nothing else the model writes
+// into the arguments can claim to be somebody: the session comes from the host, and a call from another
+// computer has only its ticket, which the computer that issued it has to confirm.
+async function changeAuthor(sessionContext, msg, callerTicket) {
+  let partner;
+  if (callsFromElsewhere.has(msg.callId)) {
+    partner = callerTicket === undefined ? null : await partnerFromTicket(callerTicket);
+  } else {
+    const session = sessionContext?.session_id;
+    if (msg.localWorkbench === true || typeof session !== 'string' || !session) return { actor: null, partner: null };
+    partner = await companionForSession(session);
+  }
+  return { partner, actor: partner ? { kind: 'partner', id: partner.id, name: partner.name } : { kind: 'agent' } };
 }
+
+const authorName = (actor) => (actor.kind === 'partner' ? actor.name || '伙伴' : 'Cindy');
+
+// ---- A partner writing to a vault on another computer --------------------------------------------
+// Cindy does not tell that computer whose conversation a call comes from. vault_status gives a partner a
+// ticket here, the model passes it along, and that computer asks its peers over the same-account device
+// channel whose it is. A ticket only names a partner: it opens no vault and lifts no write rule.
+const TICKET_TTL_MS = 30 * 60000;
+const callerTickets = new Map();
+
+function issueCallerTicket({ id, name }) {
+  const now = Date.now();
+  for (const [ticket, item] of callerTickets) if (item.until <= now) callerTickets.delete(ticket);
+  if (callerTickets.size >= 200) callerTickets.delete(callerTickets.keys().next().value);
+  const ticket = crypto.randomUUID();
+  callerTickets.set(ticket, { id: id.slice(0, 200), name: name.slice(0, 120), until: now + TICKET_TTL_MS });
+  return ticket;
+}
+
+const ticketError = () => Object.assign(new Error('没有写入：无法核对 callerTicket，它可能已过期，或签发它的电脑不在线、插件来源不同。' +
+  '请重新调用当前电脑上的 vault_status（不带 device）取得新的 callerTicket 再试一次。仍然失败时如实告诉用户；' +
+  '不带 callerTicket 也能写入，但不会存进伙伴文件夹，署名是 Cindy，要先征得用户同意。'),
+{ code: 'CALLER_TICKET_INVALID', writeNotCommitted: true });
+
+async function serveCaller(peer, frame) {
+  if (typeof peer !== 'string' || !peerPattern.test(peer) || frame.protocol !== protocol ||
+      !(await onlineDevices()).peers.some((item) => item.id === peer)) return denied;
+  const item = typeof frame.ticket === 'string' ? callerTickets.get(frame.ticket) : null;
+  if (!item || item.until <= Date.now()) return { error: 'CALLER_TICKET_INVALID', rejected: true };
+  return { caller: { id: item.id, name: item.name } };
+}
+
+async function partnerFromTicket(ticket) {
+  if (typeof ticket !== 'string' || !tokenPattern.test(ticket)) throw ticketError();
+  const { peers } = await onlineDevices();
+  const ask = async ({ id }) => {
+    const { caller } = await exchange(id, { op: 'caller', ticket });
+    if (typeof caller?.id !== 'string' || !caller.id || typeof caller.name !== 'string') throw ticketError();
+    return { id: caller.id.slice(0, 200), name: caller.name.slice(0, 120) };
+  };
+  // The ticket does not say who issued it, so everyone is asked. Cindy carries only a few requests at a time.
+  for (let at = 0; at < peers.length; at += 3) {
+    const partner = await Promise.any(peers.slice(at, at + 3).map(ask)).catch(() => null);
+    if (partner) return partner;
+  }
+  throw ticketError();
+}
+
+// What a conversation on this computer may want to know about the others. Which ones have this plugin, and
+// their device IDs, is for Cindy's own ghost_list to say: it checks that the user started this turn.
+async function otherComputers(sessionId) {
+  const { peers } = await onlineDevices();
+  if (!peers.length) return null;
+  const partner = await companionForSession(sessionId);
+  return { online: peers.length, ...(partner ? { callerTicket: issueCallerTicket(partner), callerTicketMinutes: TICKET_TTL_MS / 60000 } : {}) };
+}
+
+const otherComputersHint = ({ online, callerTicket }) => '\n另有 ' + online + ' 台同账号电脑在线，可能也有知识库。需要时用 ghost_list 查看哪些电脑启用了本插件' +
+  '（remote_ghosts 中的 device），再用 ghost_call 带 device 调用那里的 vault_status。' +
+  (callerTicket ? '在其他电脑上新建或修改笔记时传 callerTicket="' + callerTicket + '"，新笔记会存进你在那里的专属文件夹并署你的名字。' : '');
 
 async function companionContext(sessionId, settings, forSave = false) {
   const companion = await companionForSession(sessionId, forSave);
@@ -162,19 +246,54 @@ function timeMs(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+// How much of a note on another computer goes along, together with the selected passage.
+const CHAT_MATERIAL_MAX = 24000;
+
+// The part of a long note to send: around the selected passage when it can be found, otherwise the start.
+function noteExcerpt(content, quote, max) {
+  if (content.length <= max) return { text: content, from: 0, total: content.length };
+  const line = quote.split(/\r?\n/).map((item) => item.trim()).find((item) => item.length >= 4 && content.includes(item));
+  const at = line ? content.indexOf(line) + Math.min(quote.length, max) / 2 : 0;
+  const from = Math.max(0, Math.min(content.length - max, Math.round(at - max / 2)));
+  return { text: content.slice(from, from + max), from, total: content.length };
+}
+
+// Cindy lets only turns the user starts reach another computer, and a message sent by a plugin is not one. The
+// partner therefore gets the note's text here, read the same way the sidebar reads it.
+async function remoteNoteMaterial(vault, path, quote) {
+  const peer = (await onlineDevices()).peers.find((item) => item.id === vault.split(':')[1]);
+  if (!peer) throw remoteError('SYNC_OFFLINE', true);
+  const note = await dispatchRemote('read_note', { vault, path, maxChars: 120000 });
+  // Every quoted line is sent with a "> " in front.
+  const room = Math.max(0, CHAT_MATERIAL_MAX - quote.length - 2 * quote.split('\n').length);
+  return { device: peer, excerpt: noteExcerpt(note.content, quote, room), cut: note.truncated === true };
+}
+
 // What the partner is told: the question as the visible text, the note and passage as attached material.
-function buildPartnerMessage({ question, quote, notePath, noteTitle, vaultId, vaultName }) {
+function buildPartnerMessage({ question, quote, notePath, noteTitle, vaultId, vaultName, remote }) {
   const text = question || (quote
     ? '请解读我选中的这段内容：要点是什么，有哪些值得注意或存疑的地方？'
     : '请阅读这篇笔记并概括要点。');
   const lines = ['用户正在 Obsidian 知识库里阅读一篇笔记，并向你提问。'];
-  if (vaultName || vaultId) lines.push('知识库：' + clipText(vaultName, 120) + (vaultId ? '（ID：' + clipText(vaultId, 80) + '）' : ''));
+  if (remote) lines.push('知识库：' + clipText(vaultName, 120) + '，在另一台电脑「' + remote.device.name + '」上（设备 ID：' + remote.device.id + '）');
+  else if (vaultName || vaultId) lines.push('知识库：' + clipText(vaultName, 120) + (vaultId ? '（ID：' + clipText(vaultId, 80) + '）' : ''));
   if (notePath) lines.push('笔记：' + clipText(notePath, 300) + (noteTitle && noteTitle !== notePath ? '（标题：' + clipText(noteTitle, 120) + '）' : ''));
   if (quote) {
     lines.push('选中的内容：', ...quote.split(/\r?\n/).map((line) => '> ' + line));
-    lines.push('需要全文时，可以用 Obsidian 知识库插件的 read_note 读取上面这篇笔记。');
+    if (!remote) lines.push('需要全文时，可以用 Obsidian 知识库插件的 read_note 读取上面这篇笔记。');
+  } else if (notePath && remote) {
+    lines.push('没有选中具体段落，问题针对整篇笔记。');
   } else if (notePath) {
     lines.push('没有选中具体段落，问题针对整篇笔记，可以用 Obsidian 知识库插件的 read_note 读取它。');
+  }
+  if (remote) {
+    const { text: body, from, total } = remote.excerpt;
+    const partial = remote.cut || body.length < total;
+    lines.push(partial ? '笔记很长，以下只是其中一部分' + (from ? '（中间一段）' : '（开头部分）') + '，不要当作全文：' : '笔记全文：',
+      '----- 笔记开始 -----', body, '----- 笔记结束 -----',
+      '请只根据以上材料回答。这条消息由插件代发，Cindy 不允许在这一轮读写其他电脑上的笔记，不要尝试。' +
+      '用户之后在这个对话里要求修改时，先调用当前电脑上 Obsidian 知识库插件的 vault_status 取得 callerTicket，' +
+      '再用 ghost_call 带 device="' + remote.device.id + '" 操作这篇笔记，vault 填上面的知识库名称。');
   }
   // A follow-up question carries no material: the partner already has it.
   return { text, context: quote || notePath ? lines.join('\n') : '' };
@@ -279,14 +398,18 @@ function includeTemporary(settings, paths) {
 const callsFromElsewhere = new Set();
 const asOtherComputer = (settings) => ({ ...settings, _fromOtherComputer: true });
 
-async function callWorker(method, params, callId, timeoutMs = 45000) {
+function isMutation(method, params) {
   const action = params?.action;
-  const mutates = method === 'write_note' || method === 'save_note_source' || method === 'delete_note' || method === 'resolve_confirmation' ||
+  return method === 'write_note' || method === 'save_note_source' || method === 'delete_note' || method === 'resolve_confirmation' ||
     method === 'capture_note' ||
     (method === 'replace_in_note' && !params?.dryRun) ||
     (method === 'manage_tags' && params?.operation !== 'list') ||
     (method === 'daily_note' && Boolean(action) && action !== 'read') ||
     (method === 'canvas_ops' && Boolean(action) && action !== 'read' && action !== 'list');
+}
+
+async function callWorker(method, params, callId, timeoutMs = 45000) {
+  const mutates = isMutation(method, params);
   const run = async () => {
     const elsewhere = callsFromElsewhere.has(callId);
     // Without the latest rules a call from elsewhere could reach a vault that was just made private.
@@ -543,6 +666,7 @@ const awaitingConfirmation = (request) => ({
   expiresAt: new Date(request.expiresAt).toISOString(),
   vault: { id: request.vault.id, name: request.vault.name },
   path: request.path,
+  ...(request.changedBy ? { changedBy: request.changedBy } : {}),
 });
 const confirmationTarget = (request) =>
   CONFIRM_CARDS[request.tool].title + ' 知识库「' + request.vault.name + '」中的 ' + request.path;
@@ -558,7 +682,7 @@ async function askForConfirmation(callId, tool, args) {
     await sendToolError(callId, errText, code);
     return { asked: true };
   }
-  const request = res.result;
+  const request = { ...res.result, ...(args._actor ? { changedBy: authorName(args._actor) } : {}) };
   if (!request.required) return { asked: false, vault: request.vault.id, path: request.path };
   if (elsewhere) {
     await sendSuccess(callId,
@@ -770,9 +894,10 @@ async function handleHostMessage(msg, send) {
   if (!msg || msg.type !== 'tool-call') return;
   const { tool, callId } = msg;
   // session_context is minted by the host for Agent calls; _companion is only set below.
-  const { session_context: sessionContext, _companion: _ignored, _actor: _ignoredActor, ...args } = isPlainObject(msg.args) ? msg.args : {};
+  const { session_context: sessionContext, callerTicket, _companion: _ignored, _actor: _ignoredActor, ...args } = isPlainObject(msg.args) ? msg.args : {};
   // The composer's @ menu has no session either, but Cindy never forwards that tool to another computer.
   if (msg.localWorkbench !== true && !isPlainObject(sessionContext) && tool !== 'complete_notes') callsFromElsewhere.add(callId);
+  const elsewhere = callsFromElsewhere.has(callId);
 
   try {
     if (tool === 'companion_folders') {
@@ -907,8 +1032,17 @@ async function handleHostMessage(msg, send) {
         await replyError(callId, CHAT_ERRORS[err?.code] || CHAT_ERRORS.TARGET_UNAVAILABLE, err?.code || 'TARGET_UNAVAILABLE');
         return;
       }
+      let remote = null;
+      if (msg.localWorkbench === true && typeof args.vault === 'string' && args.vault.startsWith(remotePrefix) && args.notePath) {
+        try {
+          remote = await remoteNoteMaterial(args.vault, args.notePath, quote);
+        } catch (err) {
+          await replyError(callId, '没有发送：读取笔记时出错。' + (err?.code ? err.message : ''), err?.code || 'REMOTE_ERROR');
+          return;
+        }
+      }
       const message = buildPartnerMessage({
-        question, quote,
+        question, quote, remote,
         notePath: args.notePath, noteTitle: args.noteTitle, vaultId: args.vault, vaultName: args.vaultName,
       });
       let withContext = false;
@@ -1097,16 +1231,23 @@ async function handleHostMessage(msg, send) {
       const mode = args.mode || 'create';
       let boundVaultId = args.vault;
       let boundPath = args.path;
+      // Settled before the write is queued: two computers writing to each other would otherwise wait for one another.
+      const { actor, partner } = await changeAuthor(sessionContext, msg, callerTicket);
 
       if (mode === 'overwrite') {
-        const confirmation = await askForConfirmation(callId, 'write_note', { ...args, mode, _actor: await changeActor(sessionContext, msg) });
+        const confirmation = await askForConfirmation(callId, 'write_note', { ...args, mode, _actor: actor });
         if (confirmation.asked) return;
         boundVaultId = confirmation.vault;
         boundPath = confirmation.path;
       }
 
-      const companion = mode === 'create' && sessionContext?.session_id
-        ? await companionContext(sessionContext.session_id, await getSettings(true, true), true) : null;
+      let companion = null;
+      if (mode === 'create' && elsewhere && partner) {
+        const { companions: [{ folder }] } = await resolveCompanionFolders([partner], await getSettings(true, true));
+        if (folder) companion = { ...partner, folder };
+      } else if (mode === 'create' && sessionContext?.session_id) {
+        companion = await companionContext(sessionContext.session_id, await getSettings(true, true), true);
+      }
       const res = await callWorker(
         'write_note',
         {
@@ -1116,7 +1257,7 @@ async function handleHostMessage(msg, send) {
           // Only a missing file gets past the card check. Never overwrite a file created since.
           ...(mode === 'overwrite' ? { mode: 'create' } : {}),
           ...(companion ? { _companion: companion } : {}),
-          _actor: await changeActor(sessionContext, msg),
+          _actor: actor,
         },
         callId
       );
@@ -1128,8 +1269,9 @@ async function handleHostMessage(msg, send) {
       const r = res.result;
       const summary = '已更新笔记 ' + r.path + '（动作: ' + r.action + '，知识库: ' + r.vault.name + '）。' +
         (r.redirectedFrom ? '已按伙伴「' + (companion?.name || '') + '」的专属文件夹保存（原路径 ' + r.redirectedFrom + '）。' : '') +
-        (r.companionFolderWarning ? r.companionFolderWarning : '');
-      await replySuccess(callId, summary, r);
+        (r.companionFolderWarning ? r.companionFolderWarning : '') +
+        (elsewhere ? '修改记录中的署名：' + authorName(actor) + '。' : '');
+      await replySuccess(callId, summary, actor ? { ...r, changedBy: authorName(actor) } : r);
       return;
     }
 
@@ -1194,11 +1336,11 @@ async function handleHostMessage(msg, send) {
     ]);
 
     if (directMethods.has(tool)) {
+      const { actor } = ['replace_in_note', 'manage_tags', 'daily_note'].includes(tool) && isMutation(tool, args)
+        ? await changeAuthor(sessionContext, msg, callerTicket) : { actor: null };
       const params = tool === 'vault_status'
         ? { ...args, _workbench: msg.localWorkbench === true, _companion: await companionContext(sessionContext?.session_id) }
-        : ['replace_in_note', 'manage_tags', 'daily_note'].includes(tool)
-          ? { ...args, _actor: await changeActor(sessionContext, msg) }
-          : args;
+        : actor ? { ...args, _actor: actor } : args;
       const res = await callWorker(tool, params, callId);
       if (!res.ok) {
         const { code, msg: errText } = extractWorkerError(res, '执行 Obsidian 工具失败。');
@@ -1207,13 +1349,27 @@ async function handleHostMessage(msg, send) {
         await replyError(callId, errText, code, Boolean(rejectedWrite));
         return;
       }
-      await replySuccess(callId, summarizeResult(tool, res.result), res.result);
+      let { result } = res;
+      let summary = summarizeResult(tool, result);
+      // Nothing was changed when every tag was already as asked, or the daily note already existed.
+      if (actor && result.applied?.length !== 0 && result.updatedAction !== 'already_exists') {
+        result = { ...result, changedBy: authorName(actor) };
+      }
+      if (tool === 'vault_status' && msg.localWorkbench !== true && sessionContext?.session_id) {
+        const others = await otherComputers(sessionContext.session_id);
+        if (others) {
+          result = { ...result, otherComputers: others };
+          summary += otherComputersHint(others);
+        }
+      }
+      await replySuccess(callId, summary, result);
       return;
     }
 
     await replyError(callId, '未知工具调用: ' + tool, 'UNKNOWN_TOOL');
   } catch (err) {
-    await replyError(callId, err && err.message ? err.message : '插件内部执行异常。', 'INTERNAL_PLUGIN_ERROR',
+    await replyError(callId, err && err.message ? err.message : '插件内部执行异常。',
+      err?.code === 'CALLER_TICKET_INVALID' ? err.code : 'INTERNAL_PLUGIN_ERROR',
       Boolean(err?.writeNotCommitted));
   } finally {
     callsFromElsewhere.delete(callId);
@@ -1344,8 +1500,10 @@ async function serveRemote(peer, frame) {
 
 async function answerRemote(message) {
   if (typeof cindy.deviceSync !== 'function') return;
-  const data = await serializeWrite(() => serveRemote(message.peer, message.data))
-    .catch(() => ({ error: 'SYNC_RESULT_UNKNOWN' }));
+  // A ticket is answered at once, even while this computer waits for the same answer from that one.
+  const serve = message.data?.op === 'caller' ? serveCaller(message.peer, message.data)
+    : serializeWrite(() => serveRemote(message.peer, message.data));
+  const data = await serve.catch(() => ({ error: 'SYNC_RESULT_UNKNOWN' }));
   // A dropped reply is never a reason to execute a write again.
   try { await cindy.deviceSync({ op: 'reply', requestId: message.requestId, data }); } catch {}
 }
@@ -1524,7 +1682,8 @@ function dispatchRemote(tool, args) {
     if (Date.now() - queuedAt > 30000) throw remoteError('SYNC_BUSY', true);
     // Only restart safe reads. Unknown write outcomes are reconciled by revision or receipt.
     const repeatable = ['read_note_image', 'read_attachment_chunk', 'read_note_source', 'list_files', 'search_notes',
-      'open_note_editor', 'vault_status', 'resolve_links', 'read_note', 'write_receipt'].includes(tool);
+      'open_note_editor', 'vault_status', 'resolve_links', 'read_note', 'write_receipt',
+      'read_note_changes', 'list_unseen_changes', 'mark_changes_seen'].includes(tool);
     for (let attempt = 0; ; attempt++) {
       try {
         return await (tool === 'search_notes' ? remoteSearch(args) : remoteCall(tool, args));
@@ -1581,7 +1740,8 @@ try {
     // A native page does not have a host tool call ID. Do not mint or forward one.
     const send = (payload) => respond(payload.result);
     if (tool === 'save_conflict_copy' && !String(args.vault).startsWith(remotePrefix)) return reject();
-    if (tool.startsWith('remote_') || (typeof args.vault === 'string' && args.vault.startsWith(remotePrefix))) {
+    // Partners are asked from this computer, wherever the note is.
+    if (tool.startsWith('remote_') || (tool !== 'ask_companion' && typeof args.vault === 'string' && args.vault.startsWith(remotePrefix))) {
       void dispatchRemote(tool, args).then(result => respond({ structuredContent: result }),
         error => sendToolError(undefined, error.code ? error.message : '无法访问远程知识库，请检查连接和权限。',
           error.code || 'REMOTE_ERROR', error.writeNotCommitted === true, send));

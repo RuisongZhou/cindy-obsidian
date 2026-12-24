@@ -2334,7 +2334,7 @@ function updateControls() {
   const remote = Boolean(vault?.peer);
   $('#vault-select').disabled = !initialized || switching || createPending || dailyToggling ||
     !(devices.available || localVaults.length || remote);
-  for (const id of ['vault-write-settings', 'companion-settings', 'add-by-path', 'btn-open-obs', 'btn-ask', 'btn-pick-vault']) {
+  for (const id of ['vault-write-settings', 'companion-settings', 'add-by-path', 'btn-open-obs', 'btn-pick-vault']) {
     $('#' + id).classList.toggle('hidden', remote);
   }
   $('#btn-refresh').disabled = !initialized || switching;
@@ -3308,10 +3308,17 @@ function finishChanges(d) {
   markUnseenNotes();
 }
 
+// Vaults on computers whose plugin is too old to say who changed what. They work as before, without marks.
+// Every pass over the devices asks them again, in case that computer has been updated.
+const withoutChangeLog = new Set();
+function noteMissingChangeLog(vaultId, error) {
+  if (remoteVault(vaultId) && error.code === 'SHARE_DENIED') withoutChangeLog.add(vaultId);
+}
+
 // What the change log knows about a note that was just opened: changes made while it was closed come back
 // as marks, so nothing a partner did in the meantime goes unnoticed.
 async function loadChangeInfo(d) {
-  if (remoteVault(d.vaultId)) return;
+  if (withoutChangeLog.has(d.vaultId)) return;
   try {
     const found = await callTool('read_note_changes', { vault: d.vaultId, path: d.path }, 15000);
     if (doc !== d) return;
@@ -3338,15 +3345,16 @@ async function loadChangeInfo(d) {
     addActors(d, actors);
     d.banner = 'unmarked';
     renderChangePill(d.editor.changeSummary());
-  } catch {
+  } catch (error) {
     // Without the log the note simply opens unmarked.
+    noteMissingChangeLog(d.vaultId, error);
   }
 }
 
 // Who made the edits that arrived since the note was opened, as far as the log knows. The file changes a
 // moment before the log entry is written, so an empty answer is asked once more before giving up.
 async function fetchSources(d, retry = true) {
-  if (remoteVault(d.vaultId)) return { list: [], latestId: null };
+  if (withoutChangeLog.has(d.vaultId)) return { list: [], latestId: null };
   try {
     const found = await callTool('read_note_changes', { vault: d.vaultId, path: d.path, withBaseline: false }, 10000);
     const newer = found.entries.filter((entry) => Number(entry.id) > Number(d.knownChangeId || 0) && entry.ts >= d.openedAt - 2000);
@@ -3355,7 +3363,8 @@ async function fetchSources(d, retry = true) {
       return fetchSources(d, false);
     }
     return { list: newer.map((entry) => actorEntry(entry.actor, entry.ts)), latestId: found.latestId };
-  } catch {
+  } catch (error) {
+    noteMissingChangeLog(d.vaultId, error);
     return { list: [], latestId: null };
   }
 }
@@ -3394,7 +3403,7 @@ function markUnseenNotes() {
 }
 
 async function refreshUnseen(vaultId) {
-  if (remoteVault(vaultId)) return;
+  if (withoutChangeLog.has(vaultId)) return;
   try {
     const { notes } = await callTool('list_unseen_changes', { vault: vaultId }, 15000);
     if (vault?.id !== vaultId) return;
@@ -3402,8 +3411,9 @@ async function refreshUnseen(vaultId) {
     if (JSON.stringify([...next]) === JSON.stringify([...unseenNotes])) return;
     unseenNotes = next;
     markUnseenNotes();
-  } catch {
+  } catch (error) {
     // Keep the dots that are shown.
+    noteMissingChangeLog(vaultId, error);
   }
 }
 
@@ -3585,7 +3595,8 @@ async function treeTick() {
     // The recent list and the counts come from the vault index, which the worker rebuilds when its copy is
     // a few seconds old, so reading them now and then is enough.
     if (++recentTicks % 3 === 0 && seq === treeRequest) await refreshRecents(vaultId, seq);
-    if (seq === treeRequest) await refreshUnseen(vaultId);
+    // Another computer is asked less often: every question to it waits in line with the reader's own work.
+    if (seq === treeRequest && (!remoteVault(vaultId) || recentTicks % 3 === 0)) await refreshUnseen(vaultId);
   } finally {
     treeBusy = false;
   }
@@ -3945,7 +3956,7 @@ function scheduleAskPill() {
 // The pill floats next to the selection; it hides when nothing is selected in the note.
 function updateAskPill() {
   const pill = $('#ask-pill');
-  const picked = !doc || !vault || vault.peer || activeTab !== 'browse' || !doc.editor.hasFocus() ? null : bodySelection();
+  const picked = !doc || !vault || activeTab !== 'browse' || !doc.editor.hasFocus() ? null : bodySelection();
   if (!picked || picked.rect.bottom < 0 || picked.rect.top > window.innerHeight) {
     askPillText = '';
     pill.classList.add('hidden');
@@ -4000,6 +4011,10 @@ function renderAskTurn(turn) {
     answer.append(body);
     const meta = el('div', 'ask-meta');
     if (turn.reply.truncated) meta.append(el('span', 'help', ui('回复很长，这里只显示了前面一部分。', 'The reply is long; only the start is shown here.')));
+    if (remoteVault(ask.vaultId) && turn === ask.turns.at(-1)) {
+      meta.append(el('span', 'help', ui('「' + name + '」只看到了发给它的内容。要让它修改这篇笔记，请到它的对话里告诉它。',
+        name + ' saw only the text it was sent. To have it change this note, tell it in its conversation.')));
+    }
     if (turn.approximate) meta.append(el('span', 'help', ui('这是伙伴最新的一条回复，可能不是针对这条消息。', 'This is the partner’s latest reply and may not be about this message.')));
     meta.append(openButton());
     answer.append(meta);
@@ -4885,6 +4900,7 @@ async function discoverDevices() {
     renderSharing();
     updateControls();
   }
+  withoutChangeLog.clear();
   // Also refresh unchanged peers: their registrations and privacy options may change.
   for (const peer of devices.peers) void loadCatalog(peer.id);
 }

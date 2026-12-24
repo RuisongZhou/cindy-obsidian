@@ -1,12 +1,12 @@
 {
   "name": "Obsidian ボールト",
-  "description": "Cindy で Obsidian ノートを検索・引用・編集し、リンクの閲覧、デイリーノートの記録、会話の保存、Canvas の編集ができます。サイドバーから同じアカウントの別のパソコンの保管庫も開けます。",
-  "whenToUse": "ローカルの Obsidian ボールトでフォルダー一覧、ノート検索・閲覧、作成・編集・文字列置換・ゴミ箱移動、タグやフロントマター管理、デイリーノート記録、リンク・孤立ノート分析、Canvas 編集、またはワークベンチや Obsidian アプリ起動を行うときに使用します。",
+  "description": "Cindy で Obsidian ノートを検索・引用・編集し、リンクの閲覧、デイリーノートの記録、会話の保存、Canvas の編集ができます。同じアカウントの別のパソコンの保管庫も、サイドバーや会話から使えます。",
+  "whenToUse": "このパソコンや同じアカウントの別のパソコンの Obsidian ボールトでフォルダー一覧、ノート検索・閲覧、作成・編集・文字列置換・ゴミ箱移動、タグやフロントマター管理、デイリーノート記録、リンク・孤立ノート分析、Canvas 編集、またはワークベンチや Obsidian アプリ起動を行うときに使用します。",
   "mainView": { "title": "Obsidian ボールト" },
   "taskView": { "title": "Obsidian ノート" },
   "tools": {
     "vault_status": {
-      "description": "登録済みボールト一覧、書き込みルール、Obsidian CLI の状態、選択中ボールトの概要統計（ノート数・リンク数・未完了タスク・主要タグ・最近のノート）を確認します。パートナーの会話では、そのパートナー専用フォルダー（summary.defaultFolder）も返します。タグ一覧全体は list_tags を使用してください。"
+      "description": "登録済みボールト一覧、書き込みルール、Obsidian CLI の状態、選択中ボールトの概要統計（ノート数・リンク数・未完了タスク・主要タグ・最近のノート）を確認します。パートナーの会話では、そのパートナー専用フォルダー（summary.defaultFolder）も返します。別のパソコンがオンラインのときは otherComputers（台数と、パートナーがそこへ書き込む際に使う callerTicket）も返します。目的のボールトがこのパソコンにない場合も最初に呼び出してください。タグ一覧全体は list_tags を使用してください。"
     },
     "list_files": {
       "description": "ボールト内のフォルダーとファイルを階層・深さ・拡張子（md、canvas、png など）で一覧表示します。ディレクトリ情報のみ取得します。キーワードやタグでのノート検索は search_notes を使用してください。"
@@ -47,6 +47,9 @@
     "write_note": {
       "description": "ノートの新規作成、上書き、追記、見出し・ブロック編集、タグ以外のフロントマター更新を行います。パートナーの会話でフォルダー未指定（または受信箱）の新規ノートは、そのパートナー専用フォルダーに保存され、実際のパスを返します。部分置換は replace_in_note、既存ノートのタグ編集は manage_tags、ゴミ箱移動は delete_note、デイリーノートは daily_note を使用してください。既存ノートの上書きはすぐには実行されません。会話に確認カードが表示され（status=\"awaiting_confirmation\"）、ユーザーがクリックした後に書き込みます。",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "任意。別のパソコンのボールトを device 指定で操作するときだけ使います。パートナーの会話では、先にこのパソコンの vault_status を呼び出し、otherComputers.callerTicket をそのまま渡してください。新しいノートはそのパートナー専用フォルダーに保存され、変更履歴にパートナー名が残ります。"
+        },
         "/properties/headingPath": {
           "description": "同名見出しを区別する完全見出しパス。heading と blockId とは併用できません。"
         },
@@ -58,6 +61,9 @@
     "replace_in_note": {
       "description": "既存ノートの本文、見出し区間、またはブロック内で大文字・小文字を区別して文字列置換を行います（フロントマターは保持）。既定では一致 1 件のみ書き込み、dryRun で事前確認できます。セクション全体の書き換えは write_note を使用してください。",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "任意。別のパソコンのボールトを device 指定で操作するときだけ使います。パートナーの会話では、先にこのパソコンの vault_status を呼び出し、otherComputers.callerTicket をそのまま渡してください。新しいノートはそのパートナー専用フォルダーに保存され、変更履歴にパートナー名が残ります。"
+        },
         "/properties/headingPath": {
           "description": "置換範囲を限定する完全見出しパス。heading と blockId とは併用できません。"
         },
@@ -89,10 +95,20 @@
       }
     },
     "manage_tags": {
-      "description": "単一 Markdown ノートのフロントマターにあるタグを完全一致で一覧・追加・削除します。大文字小文字を区別せず子タグを誤削除しません。ボールト全体のタグ一覧は list_tags を使用してください。"
+      "description": "単一 Markdown ノートのフロントマターにあるタグを完全一致で一覧・追加・削除します。大文字小文字を区別せず子タグを誤削除しません。ボールト全体のタグ一覧は list_tags を使用してください。",
+      "parameters": {
+        "/properties/callerTicket": {
+          "description": "任意。別のパソコンのボールトを device 指定で操作するときだけ使います。パートナーの会話では、先にこのパソコンの vault_status を呼び出し、otherComputers.callerTicket をそのまま渡してください。新しいノートはそのパートナー専用フォルダーに保存され、変更履歴にパートナー名が残ります。"
+        }
+      }
     },
     "daily_note": {
-      "description": "設定されたフォルダー・日付形式・テンプレートに従い、デイリーノートの読み取り、初期化、時刻付き記録やタスクの追記を行います。"
+      "description": "設定されたフォルダー・日付形式・テンプレートに従い、デイリーノートの読み取り、初期化、時刻付き記録やタスクの追記を行います。",
+      "parameters": {
+        "/properties/callerTicket": {
+          "description": "任意。別のパソコンのボールトを device 指定で操作するときだけ使います。パートナーの会話では、先にこのパソコンの vault_status を呼び出し、otherComputers.callerTicket をそのまま渡してください。新しいノートはそのパートナー専用フォルダーに保存され、変更履歴にパートナー名が残ります。"
+        }
+      }
     },
     "graph_links": {
       "description": "ノートのリンク・埋め込み・バックリンク・未リンク言及・2 ホップ関連ノート、またはボールトのハブと孤立ノートを分析します。タグ集計は list_tags を使用してください。"

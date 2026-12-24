@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.146",
   "id": "obsidian-vault",
   "name": "Obsidian 知识库",
-  "description": "在 Cindy 中搜索、引用和编辑 Obsidian 笔记，浏览双链、记录日记、保存对话和编辑白板。还可从侧栏访问同账号其他电脑上的知识库。",
-  "whenToUse": "用户想在本机 Obsidian 知识库（Vault）中浏览目录、搜索或阅读笔记、创建/编辑/替换/移入回收站笔记、管理标签或 Frontmatter 属性、读写每日日记（Daily Note）、分析双链与孤立笔记、编辑 Canvas 白板，或打开知识库工作台与桌面端 Obsidian 时找我",
+  "description": "在 Cindy 中搜索、引用和编辑 Obsidian 笔记，浏览双链、记录日记、保存对话和编辑白板。同账号其他电脑上的知识库，也能从侧栏打开或在对话中使用。",
+  "whenToUse": "用户想在本机或同账号其他电脑的 Obsidian 知识库（Vault）中浏览目录、搜索或阅读笔记、创建/编辑/替换/移入回收站笔记、管理标签或 Frontmatter 属性、读写每日日记（Daily Note）、分析双链与孤立笔记、编辑 Canvas 白板，或打开知识库工作台与桌面端 Obsidian 时找我",
   "icon": "assets/icon.png",
   "readme": {
     "en": "README.md",
@@ -16,8 +16,8 @@
     "ja": "locales/ja.json",
     "ko": "locales/ko.json"
   },
-  "version": "1.4.7",
-  "releaseNotes": "修复两个跨电脑使用的问题。设为「仅本机可用」的知识库，现在也不能被其他电脑上的对话读取或修改。在一台电脑的对话里让另一台电脑移入回收站、整篇覆盖笔记或整板替换白板时，确认卡片会显示在当前对话中，点击后才由那台电脑执行。两台电脑都需要更新到 1.4.7。",
+  "version": "1.5.0",
+  "releaseNotes": "伙伴现在可以把笔记写到你其他电脑上的知识库。新笔记会存进伙伴在那台电脑上的专属文件夹，修改记录显示伙伴的名字。在侧栏打开其他电脑的知识库时，也能看到谁改了什么，还能选中内容向伙伴提问。在插件设置里填写没有添加过的默认知识库时，会提示怎么添加，不再直接保存。跨电脑使用时，两台电脑都需要更新到 1.5.0，并使用同一来源的插件。",
   "library": true,
   "entry": "main.js",
   "launch": "resident",
@@ -81,7 +81,7 @@
   "tools": [
     {
       "name": "vault_status",
-      "description": "查看本机已登记的 Obsidian 知识库列表、写入规则（只读/允许目录）、Obsidian CLI 状态，以及当前库的概览统计（笔记数、双链数、未完待办、高频标签摘要、日记与收件箱目录、近期修改笔记）。在伙伴对话中还返回该伙伴的专属文件夹（summary.defaultFolder）。首次摸底知识库时优先调用；查看完整标签列表请用 list_tags。",
+      "description": "查看本机已登记的 Obsidian 知识库列表、写入规则（只读/允许目录）、Obsidian CLI 状态，以及当前库的概览统计（笔记数、双链数、未完待办、高频标签摘要、日记与收件箱目录、近期修改笔记）。在伙伴对话中还返回该伙伴的专属文件夹（summary.defaultFolder）。有其他电脑在线时返回 otherComputers：在线数量，以及伙伴写入那里时要用的 callerTicket。首次摸底，或本机没有用户要找的知识库时先调用；查看完整标签列表请用 list_tags。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -261,6 +261,11 @@
       "parameters": {
         "type": "object",
         "properties": {
+          "callerTicket": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "可选：仅在用 device 操作其他电脑上的知识库时传入。伙伴对话中，先调用当前电脑上的 vault_status，把 otherComputers.callerTicket 原样传入，新笔记会存进该伙伴的专属文件夹，修改记录署伙伴的名字。"
+          },
           "path": {
             "type": "string",
             "description": "目标 Markdown 笔记的库内相对路径（如 Inbox/总结.md，自动补齐 .md）。"
@@ -338,6 +343,11 @@
           "replace"
         ],
         "properties": {
+          "callerTicket": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "可选：仅在用 device 操作其他电脑上的知识库时传入。伙伴对话中，先调用当前电脑上的 vault_status，把 otherComputers.callerTicket 原样传入，新笔记会存进该伙伴的专属文件夹，修改记录署伙伴的名字。"
+          },
           "path": {
             "type": "string",
             "description": "已有笔记的精确库内相对路径。"
@@ -484,6 +494,11 @@
           "operation"
         ],
         "properties": {
+          "callerTicket": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "可选：仅在用 device 操作其他电脑上的知识库时传入。伙伴对话中，先调用当前电脑上的 vault_status，把 otherComputers.callerTicket 原样传入，新笔记会存进该伙伴的专属文件夹，修改记录署伙伴的名字。"
+          },
           "path": {
             "type": "string",
             "description": "既有 Markdown 笔记的库内相对路径。"
@@ -519,6 +534,11 @@
       "parameters": {
         "type": "object",
         "properties": {
+          "callerTicket": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "可选：仅在用 device 操作其他电脑上的知识库时传入。伙伴对话中，先调用当前电脑上的 vault_status，把 otherComputers.callerTicket 原样传入，新笔记会存进该伙伴的专属文件夹，修改记录署伙伴的名字。"
+          },
           "action": {
             "type": "string",
             "enum": [

@@ -1,12 +1,12 @@
 {
   "name": "Obsidian 보관함",
-  "description": "Cindy에서 Obsidian 노트를 검색, 인용, 편집하고 링크 탐색, 데일리 노트 작성, 대화 저장, Canvas 편집을 할 수 있습니다. 사이드바에서 같은 계정의 다른 컴퓨터에 있는 보관함도 열 수 있습니다.",
-  "whenToUse": "로컬 Obsidian 보관함에서 폴더 탐색, 노트 검색·읽기, 생성·편집·문자열 교체·휴지통 이동, 태그 및 프런트매터 관리, 데일리 노트 기록, 링크·고립 노트 분석, Canvas 편집, 또는 작업대 및 데스크톱 Obsidian 실행이 필요할 때 사용합니다.",
+  "description": "Cindy에서 Obsidian 노트를 검색, 인용, 편집하고 링크 탐색, 데일리 노트 작성, 대화 저장, Canvas 편집을 할 수 있습니다. 같은 계정의 다른 컴퓨터에 있는 보관함도 사이드바나 대화에서 사용할 수 있습니다.",
+  "whenToUse": "이 컴퓨터나 같은 계정의 다른 컴퓨터에 있는 Obsidian 보관함에서 폴더 탐색, 노트 검색·읽기, 생성·편집·문자열 교체·휴지통 이동, 태그 및 프런트매터 관리, 데일리 노트 기록, 링크·고립 노트 분석, Canvas 편집, 또는 작업대 및 데스크톱 Obsidian 실행이 필요할 때 사용합니다.",
   "mainView": { "title": "Obsidian 보관함" },
   "taskView": { "title": "Obsidian 노트" },
   "tools": {
     "vault_status": {
-      "description": "등록된 보관함 목록, 쓰기 규칙, Obsidian CLI 상태, 선택한 보관함의 요약 통계(노트·링크·미완료 작업 수, 주요 태그, 최근 노트)를 확인합니다. 파트너 대화에서는 해당 파트너 전용 폴더(summary.defaultFolder)도 반환합니다. 전체 태그 목록은 list_tags를 사용하세요."
+      "description": "등록된 보관함 목록, 쓰기 규칙, Obsidian CLI 상태, 선택한 보관함의 요약 통계(노트·링크·미완료 작업 수, 주요 태그, 최근 노트)를 확인합니다. 파트너 대화에서는 해당 파트너 전용 폴더(summary.defaultFolder)도 반환합니다. 다른 컴퓨터가 온라인이면 otherComputers(대수와, 파트너가 그곳에 쓸 때 필요한 callerTicket)도 반환합니다. 찾는 보관함이 이 컴퓨터에 없을 때도 먼저 호출하세요. 전체 태그 목록은 list_tags를 사용하세요."
     },
     "list_files": {
       "description": "보관함 안의 폴더와 파일을 경로, 깊이, 확장자(md, canvas, png 등) 기준으로 나열합니다. 디렉터리 메타데이터만 읽으며, 키워드·태그 검색은 search_notes를 사용하세요."
@@ -47,6 +47,9 @@
     "write_note": {
       "description": "노트 생성, 덮어쓰기, 추가/앞에 넣기, 제목·블록 편집, 태그 외 프런트매터 업데이트를 수행합니다. 파트너 대화에서 폴더를 지정하지 않은(또는 받은편지함의) 새 노트는 해당 파트너 전용 폴더에 저장되며 실제 경로를 반환합니다. 부분 텍스트 교체는 replace_in_note, 기존 노트 태그 편집은 manage_tags, 휴지통 이동은 delete_note, 데일리 노트는 daily_note를 사용하세요. 기존 노트 덮어쓰기는 바로 실행되지 않습니다. 대화에 확인 카드가 표시되며(status=\"awaiting_confirmation\") 사용자가 클릭한 뒤에 저장합니다.",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "선택 사항. device를 지정해 다른 컴퓨터의 보관함을 다룰 때만 사용합니다. 파트너 대화에서는 먼저 이 컴퓨터의 vault_status를 호출하고 otherComputers.callerTicket을 그대로 전달하세요. 새 노트는 해당 파트너 전용 폴더에 저장되고 변경 기록에 파트너 이름이 남습니다."
+        },
         "/properties/headingPath": {
           "description": "동일 제목 구분을 위한 전체 제목 경로. heading 및 blockId와 함께 사용할 수 없습니다."
         },
@@ -58,6 +61,9 @@
     "replace_in_note": {
       "description": "기존 노트의 본문, 제목 구간 또는 블록에서 대소문자를 구분해 문자열을 교체합니다(프런트매터 유지). 기본값은 단일 일치 시에만 쓰며 dryRun으로 사전 확인할 수 있습니다. 섹션 전체 작성은 write_note를 사용하세요.",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "선택 사항. device를 지정해 다른 컴퓨터의 보관함을 다룰 때만 사용합니다. 파트너 대화에서는 먼저 이 컴퓨터의 vault_status를 호출하고 otherComputers.callerTicket을 그대로 전달하세요. 새 노트는 해당 파트너 전용 폴더에 저장되고 변경 기록에 파트너 이름이 남습니다."
+        },
         "/properties/headingPath": {
           "description": "교체 범위를 제한할 전체 제목 경로. heading 및 blockId와 함께 사용할 수 없습니다."
         },
@@ -89,10 +95,20 @@
       }
     },
     "manage_tags": {
-      "description": "단일 Markdown 노트의 프런트매터 태그를 전체 이름으로 조회, 추가, 제거합니다. 대소문자를 무시하며 하위 태그와 본문을 유지합니다. 보관함 전체 태그 목록은 list_tags를 사용하세요."
+      "description": "단일 Markdown 노트의 프런트매터 태그를 전체 이름으로 조회, 추가, 제거합니다. 대소문자를 무시하며 하위 태그와 본문을 유지합니다. 보관함 전체 태그 목록은 list_tags를 사용하세요.",
+      "parameters": {
+        "/properties/callerTicket": {
+          "description": "선택 사항. device를 지정해 다른 컴퓨터의 보관함을 다룰 때만 사용합니다. 파트너 대화에서는 먼저 이 컴퓨터의 vault_status를 호출하고 otherComputers.callerTicket을 그대로 전달하세요. 새 노트는 해당 파트너 전용 폴더에 저장되고 변경 기록에 파트너 이름이 남습니다."
+        }
+      }
     },
     "daily_note": {
-      "description": "보관함의 폴더·날짜 형식·템플릿 설정에 따라 데일리 노트를 읽거나 생성하고 시간 표시가 있는 기록 또는 할 일을 추가합니다."
+      "description": "보관함의 폴더·날짜 형식·템플릿 설정에 따라 데일리 노트를 읽거나 생성하고 시간 표시가 있는 기록 또는 할 일을 추가합니다.",
+      "parameters": {
+        "/properties/callerTicket": {
+          "description": "선택 사항. device를 지정해 다른 컴퓨터의 보관함을 다룰 때만 사용합니다. 파트너 대화에서는 먼저 이 컴퓨터의 vault_status를 호출하고 otherComputers.callerTicket을 그대로 전달하세요. 새 노트는 해당 파트너 전용 폴더에 저장되고 변경 기록에 파트너 이름이 남습니다."
+        }
+      }
     },
     "graph_links": {
       "description": "노트의 링크, 임베드, 백링크, 미연결 언급, 2단계 연관 노트와 보관함 허브 및 고립 노트를 분석합니다. 태그 통계는 list_tags를 사용하세요."

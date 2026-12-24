@@ -1,12 +1,12 @@
 {
   "name": "Obsidian Vault",
-  "description": "Search, cite and edit Obsidian notes, follow links, keep Daily Notes, save chats and edit Canvas boards. Open vaults on other computers on your account from the sidebar.",
-  "whenToUse": "Use when the user wants to browse folders, search, read, create, edit, replace text in, or move local Obsidian notes to trash, manage tags or frontmatter properties, read or update Daily Notes, analyze wikilinks/backlinks/orphans, edit Canvas boards, or open the Obsidian workbench or desktop app.",
+  "description": "Search, cite and edit Obsidian notes, follow links, keep Daily Notes, save chats and edit Canvas boards. Use vaults on other computers on your account from the sidebar or in a conversation.",
+  "whenToUse": "Use to browse folders, search, read, create, edit, replace text in, or trash Obsidian notes on this or another computer on the account, manage tags or frontmatter properties, read or update Daily Notes, analyze wikilinks/backlinks/orphans, edit Canvas boards, or open the workbench or desktop app.",
   "mainView": { "title": "Obsidian Vault" },
   "taskView": { "title": "Obsidian Note" },
   "tools": {
     "vault_status": {
-      "description": "Inspect registered local Obsidian vaults, write policies (read-only/allowed folders), Obsidian CLI status, and active vault summary (note/link/task counts, top tag overview, daily/inbox folders, recent notes). In a partner conversation it also returns that partner's own folder (summary.defaultFolder). Call first for vault discovery; use list_tags for the full vault tag list.",
+      "description": "Inspect registered local Obsidian vaults, write policies (read-only/allowed folders), Obsidian CLI status, and active vault summary (note/link/task counts, top tag overview, daily/inbox folders, recent notes). In a partner conversation it also returns that partner's own folder (summary.defaultFolder). When other computers are online it returns otherComputers: how many, and the callerTicket a partner needs to write there. Call first for vault discovery, and when the vault the user means is not on this computer; use list_tags for the full vault tag list.",
       "parameters": {
         "/properties/vault": {
           "description": "Optional registered vault ID, name, or path; defaults to the active vault."
@@ -114,6 +114,9 @@
     "write_note": {
       "description": "Create a note or perform structured edits: overwrite, append/prepend, heading or ^block edits, and non-tag YAML frontmatter updates. In a partner conversation, a new note with no folder (or in the inbox) goes into that partner's own folder; the result returns the actual path. Use replace_in_note for literal text replacement, manage_tags for existing note tags, delete_note to move to trash, and daily_note for Daily Notes. Overwriting an existing note does not run right away: a confirmation card appears in the conversation (status=\"awaiting_confirmation\") and the plugin writes only after the user clicks it.",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "Optional. Only for a vault on another computer (ghost_call with device). In a partner conversation, call vault_status on this computer first and pass its otherComputers.callerTicket unchanged: new notes go to that partner's own folder and the edit is recorded under the partner's name."
+        },
         "/properties/path": {
           "description": "Target vault-relative .md path (auto-appends .md if omitted)."
         },
@@ -146,6 +149,9 @@
     "replace_in_note": {
       "description": "Find and replace exact literal text (case-sensitive) in an existing Markdown note's body, heading section, or ^block ID while keeping YAML frontmatter intact. Requires a unique match by default; supports dryRun preview and expectedMtimeMs conflict checks. Use write_note for section rewrites or appends.",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "Optional. Only for a vault on another computer (ghost_call with device). In a partner conversation, call vault_status on this computer first and pass its otherComputers.callerTicket unchanged: new notes go to that partner's own folder and the edit is recorded under the partner's name."
+        },
         "/properties/path": {
           "description": "Exact vault-relative path of an existing note."
         },
@@ -220,6 +226,9 @@
     "manage_tags": {
       "description": "List, add, or remove YAML frontmatter tags on a single Markdown note. Matches complete tag names case-insensitively without affecting child tags, preserving the note body and other properties. Use list_tags for vault-wide tag counts.",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "Optional. Only for a vault on another computer (ghost_call with device). In a partner conversation, call vault_status on this computer first and pass its otherComputers.callerTicket unchanged: new notes go to that partner's own folder and the edit is recorded under the partner's name."
+        },
         "/properties/path": {
           "description": "Vault-relative path of an existing Markdown note."
         },
@@ -237,6 +246,9 @@
     "daily_note": {
       "description": "Read, initialize from template, or atomically append timestamped entries or tasks to an Obsidian Daily Note using the vault's daily-note folder, date format, and template. For targeted replacements, block edits, or frontmatter changes inside a daily note, use replace_in_note, write_note, or manage_tags on its path.",
       "parameters": {
+        "/properties/callerTicket": {
+          "description": "Optional. Only for a vault on another computer (ghost_call with device). In a partner conversation, call vault_status on this computer first and pass its otherComputers.callerTicket unchanged: new notes go to that partner's own folder and the edit is recorded under the partner's name."
+        },
         "/properties/action": {
           "description": "read (read-only, never creates a file), ensure (initialize if missing), append, or add-task."
         },

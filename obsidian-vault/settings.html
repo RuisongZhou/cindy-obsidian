@@ -124,6 +124,8 @@
     overflow-wrap: anywhere;
   }
 
+  .problem { color: var(--danger); }
+
   input, select, button {
     padding: 7px 10px;
     border-radius: var(--r-sm);
@@ -147,6 +149,7 @@
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-tint);
   }
+  input[aria-invalid="true"], input[aria-invalid="true"]:hover:not(:disabled):not(:focus) { border-color: var(--danger); }
   .select-wrap { position: relative; }
   .select-wrap select { appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer; }
   .select-chev {
@@ -220,7 +223,8 @@
         <p class="group-label" data-en="Vault & Folders">知识库与目录</p>
         <div class="field">
           <label for="default_vault" data-en="Default vault">默认知识库</label>
-          <input id="default_vault" maxlength="512" aria-describedby="vault-hint">
+          <input id="default_vault" maxlength="512" aria-describedby="vault-problem vault-hint">
+          <p class="hint problem" id="vault-problem" role="alert" hidden></p>
           <p class="hint" id="vault-hint" data-en="Enter a registered vault's name or full path. Leave empty to use the vault Obsidian opened most recently. To register a folder, choose Add vault in the workbench.">填写已登记库的名称或完整路径。留空自动使用 Obsidian 最近打开的知识库。要登记新目录，请在工作台选择「添加知识库」。</p>
         </div>
         <div class="field">

@@ -28,9 +28,13 @@ Both computers must be online and signed into the same Cindy account. Use deskto
 2. Pick a vault under its computer name in the sidebar to browse folders, search, read and follow links. The owner computer determines dates and file locations. Its read-only and folder rules apply to creating and editing notes, daily entries and tasks.
 3. To restrict access, select a local vault on the owner computer and check **This computer only** under **Device sharing** in the sidebar settings. This also pauses remote access to registered vaults above or below it in the folder tree, and conversations on other computers cannot read or change them either (version 1.4.7 or later). Other computers may still display content already received. After you enable sharing again, select the vault again on the other computer.
 
-There is no offline replica. Keep unsaved text in the editor if disconnected and check the original note and receipts before retrying. Remote vaults exclude external application launches, partner questions, partner edit history and changes to owner settings. By default, chat tools and shortcuts use the computer running the task.
+There is no offline replica. Keep unsaved text in the editor if disconnected and check the original note and receipts before retrying. Remote vaults exclude external application launches and changes to owner settings. By default, chat tools and shortcuts use the computer running the task.
 
-From Cindy 0.1.204, you can also ask Cindy in a conversation to work on a vault on another computer. When it wants to trash a note, overwrite one or replace a board there, the confirmation card appears in your current conversation, and that computer runs the operation after you click. Both computers need version 1.4.7 or later of the plugin from the same source.
+When both computers have version 1.5.0 or later, a remote vault also shows who changed what. Changes you have looked at on one computer are no longer marked on the others. You can ask a partner on the current computer about a remote note too: the plugin sends the selected text together with the note (up to 24,000 characters in total). The partner can only answer at that point. To have it change the note, tell it in its conversation.
+
+From Cindy 0.1.204, you can also ask Cindy in a conversation to work on a vault on another computer. Just name the vault; no device details are needed. When Cindy wants to trash a note, overwrite one or replace a board there, the confirmation card appears in your current conversation, and that computer runs the operation after you click.
+
+New notes a partner writes to another computer go to its own folder there, and the edit is recorded under the partner’s name. Both computers need version 1.5.0 or later of the plugin from the same source. Cindy only lets a turn you started yourself work on another computer; scheduled tasks and messages passed on by other tasks cannot.
 
 ## Remote editing and downloads
 
@@ -43,10 +47,10 @@ After checking a folder under **Add vault by path**, use **Open temporarily** to
 
 ## Privacy & Safety
 
-- Notes stay on the computer that holds the vault. Remote access uses Cindy device sync to transfer the vault list and requested content. Content that Cindy reads is sent to your selected model. When you ask a partner about selected text, that text and the note’s location go to the partner you choose.
+- Notes stay on the computer that holds the vault. Remote access uses Cindy device sync to transfer the vault list and requested content. Content that Cindy reads is sent to your selected model. When you ask a partner about selected text, that text and the note’s location go to the partner you choose. For a note on another computer, the note’s content goes along.
 - Overwriting a whole note, replacing a whole Canvas board or deleting a note requires your confirmation. Deleted notes move to `.trash`.
 - You can make a vault read-only or limit which folders can be written to.
-- To show who changed what, the plugin keeps a copy of each note from before Cindy or a partner edited it (up to 512 KB per note, the last 14 days and 400 edits) in its private folder on your computer. It is not written into the vault and is not sent anywhere.
+- To show who changed what, the plugin keeps a copy of each note from before Cindy or a partner edited it (up to 512 KB per note, the last 14 days and 400 edits) in its private folder on your computer. It is not written into the vault. When you open the note on another computer on your account, it is sent there to mark the changes, and nowhere else.
 
 ## Feedback
 

@@ -2013,15 +2013,9 @@ test('overlapping saves expose both texts and keep the other editor’s version 
 });
 
 // Runs the plugin's own main.js next to the pages it opens. Only the Cindy host is simulated.
-test('a file link opens its note in the tab of the current task, whether or not the tab is already open', { skip: !chrome && 'no Chrome found' }, async (t) => {
-  const fixture = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-file-link-')));
-  const home = path.join(fixture, 'home');
-  const [first, second] = ['first', 'second'].map((name) => path.join(fixture, name));
-  for (const folder of [home, first, second]) await fs.mkdir(folder);
-  await fs.writeFile(path.join(first, 'One.md'), 'body of one');
-  await fs.writeFile(path.join(second, 'Two.md'), 'body of two');
-  await fs.writeFile(path.join(fixture, 'Outside.md'), 'not in a vault');
-
+// Opens a page that hosts the real main.js, connects it to the real worker, and returns what the page posts to
+// /result. Settings are kept in the given object, as Cindy keeps them for the plugin.
+async function runHarness(t, { fixture, home, harness, settings }) {
   const child = spawn(process.execPath, [worker], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_STATE_HOME: home },
@@ -2036,6 +2030,66 @@ test('a file link opens its note in the tab of the current task, whether or not 
   let next = 0;
   let report;
   const reported = new Promise((resolve) => { report = resolve; });
+  const server = http.createServer(async (request, response) => {
+    const { pathname } = new URL(request.url, 'http://x');
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const json = (value) => response.setHeader('content-type', 'application/json').end(JSON.stringify(value));
+    if (pathname === '/result') { report(body); response.end(); return; }
+    if (pathname === '/harness.html') { response.setHeader('content-type', 'text/html').end(harness); return; }
+    if (pathname === '/wake') { json({}); return; }
+    if (pathname === '/app-context') { json({ context: { uiLocale: 'en', theme: 'light' } }); return; }
+    if (pathname === '/kv') {
+      if (request.method !== 'PUT') { json(settings); return; }
+      for (const key of Object.keys(settings)) delete settings[key];
+      Object.assign(settings, JSON.parse(body));
+      response.statusCode = 204;
+      response.end();
+      return;
+    }
+    if (pathname === '/worker') {
+      const id = ++next;
+      const answer = await new Promise((resolve) => {
+        replies.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, ...JSON.parse(body) }) + '\n');
+      });
+      json(answer.error ? { ok: false, message: answer.error.message, data: answer.error.data } : { ok: true, result: answer.result });
+      return;
+    }
+    const file = ['/main.js', '/settings.html', '/settings.js'].includes(pathname) ? path.join(ui, '..', pathname)
+      : pathname.startsWith('/ui/') && path.join(ui, path.basename(pathname));
+    if (!file || !existsSync(file)) { response.statusCode = 404; response.end(); return; }
+    response.setHeader('content-type', file.endsWith('.js') ? 'text/javascript' : 'text/html').end(await fs.readFile(file));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const browser = spawn(chrome, [
+    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--user-data-dir=' + path.join(fixture, 'chrome'),
+    `http://127.0.0.1:${server.address().port}/harness.html`,
+  ], { stdio: 'ignore' });
+  const closed = once(browser, 'exit');
+  t.after(async () => {
+    browser.kill();
+    await closed;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    child.stdin.end();
+    await exited;
+    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const timeout = new Promise((resolve) => setTimeout(resolve, 45000, 'No result from the browser').unref());
+  return Promise.race([reported, timeout]);
+}
+
+test('a file link opens its note in the tab of the current task, whether or not the tab is already open', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const fixture = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-file-link-')));
+  const home = path.join(fixture, 'home');
+  const [first, second] = ['first', 'second'].map((name) => path.join(fixture, name));
+  for (const folder of [home, first, second]) await fs.mkdir(folder);
+  await fs.writeFile(path.join(first, 'One.md'), 'body of one');
+  await fs.writeFile(path.join(second, 'Two.md'), 'body of two');
+  await fs.writeFile(path.join(fixture, 'Outside.md'), 'not in a vault');
+
   const harness = `<!doctype html><body><script>
     const SESSION = 'task-1';
     const listeners = [];
@@ -2097,46 +2151,202 @@ test('a file link opens its note in the tab of the current task, whether or not 
     })().catch((error) => String(error)).then((body) => fetch('/result', { method: 'POST', body }));
   </script></body>`;
 
-  const server = http.createServer(async (request, response) => {
-    const { pathname } = new URL(request.url, 'http://x');
-    let body = '';
-    for await (const chunk of request) body += chunk;
-    const json = (value) => response.setHeader('content-type', 'application/json').end(JSON.stringify(value));
-    if (pathname === '/result') { report(body); response.end(); return; }
-    if (pathname === '/harness.html') { response.setHeader('content-type', 'text/html').end(harness); return; }
-    if (pathname === '/wake') { json({}); return; }
-    if (pathname === '/kv') { json({ custom_vaults: [first, second], default_vault: first }); return; }
-    if (pathname === '/worker') {
-      const id = ++next;
-      const answer = await new Promise((resolve) => {
-        replies.set(id, resolve);
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, ...JSON.parse(body) }) + '\n');
-      });
-      json(answer.error ? { ok: false, message: answer.error.message, data: answer.error.data } : { ok: true, result: answer.result });
-      return;
-    }
-    const file = pathname === '/main.js' ? path.join(ui, '../main.js') : pathname.startsWith('/ui/') && path.join(ui, path.basename(pathname));
-    if (!file || !existsSync(file)) { response.statusCode = 404; response.end(); return; }
-    response.setHeader('content-type', file.endsWith('.js') ? 'text/javascript' : 'text/html').end(await fs.readFile(file));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const browser = spawn(chrome, [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--user-data-dir=' + path.join(fixture, 'chrome'),
-    `http://127.0.0.1:${server.address().port}/harness.html`,
-  ], { stdio: 'ignore' });
-  const closed = once(browser, 'exit');
-  t.after(async () => {
-    browser.kill();
-    await closed;
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    child.stdin.end();
-    await exited;
-    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  });
-
-  const timeout = new Promise((resolve) => setTimeout(resolve, 45000, 'No result from the browser').unref());
-  assert.equal(await Promise.race([reported, timeout]), 'pass');
+  assert.equal(await runHarness(t, { fixture, home, harness, settings: { custom_vaults: [first, second], default_vault: first } }), 'pass');
   assert.match(await fs.readFile(path.join(second, 'Two.md'), 'utf8'), /edited/);
   assert.equal(await fs.readFile(path.join(first, 'One.md'), 'utf8'), 'body of one');
+});
+
+// A vault on another computer, answered by the same worker. `old` is a computer whose plugin cannot say who changed what.
+test('the settings page refuses a default vault that was never added, and says how to add it', { skip: !chrome && 'no Chrome found' }, async (t) => {
+  const fixture = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'obsidian-settings-')));
+  const home = path.join(fixture, 'home');
+  const [first, second, fresh, twin] = ['first', 'second', 'fresh', 'other/first'].map((name) => path.join(fixture, name));
+  for (const folder of [home, first, second, path.join(fresh, '.obsidian'), twin]) await fs.mkdir(folder, { recursive: true });
+  const gone = path.join(fixture, 'gone');
+  const settings = { custom_vaults: [first, second, twin], default_vault: gone, inbox_folder: 'Inbox' };
+  const harness = `<!doctype html><body><script>
+    let answering = true;
+    let listener;
+    window.cindy = {
+      onHostMessage: (handler) => { listener = handler; },
+      send: async () => {},
+      node: { request: async ({ method, params }) => {
+        if (!answering) throw new Error('worker unavailable');
+        return (await fetch('/worker', { method: 'POST', body: JSON.stringify({ method, params }) })).json();
+      } },
+    };
+    const kv = async () => (await fetch('/kv')).json();
+    async function waitFor(check, what) {
+      for (let i = 0; i < 250; i++) { if (await check()) return; await new Promise((done) => setTimeout(done, 40)); }
+      throw new Error('Timed out: ' + what + ' | ' + problem() + ' | ' + $('msg').textContent + ' | ' + JSON.stringify(await kv()));
+    }
+    const frame = document.createElement('iframe');
+    const $ = (id) => frame.contentDocument.getElementById(id);
+    const problem = () => $('vault-problem').hidden ? '' : $('vault-problem').textContent;
+    function type(id, value) {
+      $(id).value = value;
+      $(id).dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    const equal = (actual, expected, what) => { if (actual !== expected) throw new Error(what + ': ' + actual); };
+  </script><script src="/main.js"></script><script>
+    (async () => {
+      const [first, second, fresh, gone] = ${JSON.stringify([first, second, fresh, gone])};
+      frame.src = '/settings.html';
+      document.body.append(frame);
+      await new Promise((done) => { frame.onload = done; });
+      await waitFor(() => /not been added/.test(problem()), 'warning about the stored default');
+
+      // Other settings can still be saved while the stored default is wrong.
+      type('inbox_folder', 'Notes');
+      $('save').click();
+      await waitFor(async () => (await kv()).inbox_folder === 'Notes', 'inbox folder');
+      equal((await kv()).default_vault, gone, 'The default changed');
+      await waitFor(() => !$('fields').disabled, 'form ready');
+      if (!problem()) throw new Error('The warning disappeared although the default is still wrong');
+
+      type('default_vault', second);
+      equal(problem(), '', 'The warning stayed while typing');
+      $('save').click();
+      await waitFor(async () => (await kv()).default_vault === second, 'a registered path');
+      await waitFor(() => /saved/.test($('msg').textContent), 'confirmation');
+      equal(problem(), '', 'A registered vault was reported');
+
+      type('default_vault', fresh);
+      $('save').click();
+      await waitFor(() => /not been added/.test(problem()), 'warning about a folder that was never added');
+      equal((await kv()).default_vault, second, 'An unregistered folder was saved');
+      equal($('default_vault').value, fresh, 'The input was lost');
+      equal($('msg').textContent, 'Not saved. Change the default vault first.', 'Wrong status');
+      equal($('default_vault').getAttribute('aria-invalid'), 'true', 'Field not marked');
+      equal(frame.contentDocument.activeElement.id, 'default_vault', 'Focus is elsewhere');
+
+      type('default_vault', 'first');
+      $('save').click();
+      await waitFor(() => /More than one/.test(problem()), 'warning about an ambiguous name');
+      equal((await kv()).default_vault, second, 'An ambiguous name was saved');
+
+      // Following the advice clears the warning without reopening the page.
+      type('default_vault', fresh);
+      $('save').click();
+      await waitFor(() => /not been added/.test(problem()), 'second warning');
+      const workbench = new BroadcastChannel('obsidian-local-workbench-v1');
+      workbench.postMessage({ kind: 'request', id: crypto.randomUUID(), tool: 'add_vault_path', args: { path: fresh, confirmed: true } });
+      await waitFor(() => !problem(), 'warning cleared after adding the vault');
+      $('save').click();
+      await waitFor(() => /saved/.test($('msg').textContent), 'saving the added vault');
+      equal((await kv()).default_vault, fresh, 'Wrong default');
+
+      type('default_vault', '');
+      $('save').click();
+      await waitFor(async () => (await kv()).default_vault === '', 'an empty default');
+
+      // If the vault list cannot be read, saving works as it did before.
+      await waitFor(() => !$('fields').disabled, 'form ready');
+      answering = false;
+      type('default_vault', gone);
+      $('save').click();
+      await waitFor(async () => (await kv()).default_vault === gone, 'saving without an answer');
+      return 'pass';
+    })().catch((error) => String(error)).then((body) => fetch('/result', { method: 'POST', body }));
+  </script></body>`;
+  assert.equal(await runHarness(t, { fixture, home, harness, settings }), 'pass');
+});
+
+async function openRemoteVault(t, { old }, pageScript) {
+  const id = 'cindy-remote:win:00000000-0000-4000-8000-000001abcdef';
+  const asked = [];
+  const remoteCalls = [];
+  const page = await openInChrome(t, chrome, async ({ vault, rpc }) => {
+    await rpc('write_note', { vault, path: 'Plan.md', mode: 'append', content: 'added by the partner', _actor: partner });
+    const { activeVault } = await rpc('vault_status', { _workbench: true });
+    const answers = {
+      remote_devices: () => ({ available: true, online: true, peers: [{ id: 'win', name: 'Windows' }], vaults: [{ ...activeVault, localOnly: false }] }),
+      remote_catalog: () => ({ vaults: [{ id, name: 'Remote notes', access: 'edit' }] }),
+      list_chat_companions: () => ({ companions: [{ id: 'bot-1', name: 'Helper' }], canRead: true }),
+      ask_companion: (args) => { asked.push(args); return { sentAt: Date.now(), sentText: args.question, companion: { id: 'bot-1', name: 'Helper' } }; },
+      companion_reply: () => ({ state: 'replied', reply: { text: 'the answer' } }),
+    };
+    return async (tool, args, reply) => {
+      if (answers[tool]) {
+        delete reply.error;
+        reply.result = answers[tool](args);
+      } else if (args.vault === id) {
+        remoteCalls.push(tool);
+        if (old && ['read_note_changes', 'list_unseen_changes', 'mark_changes_seen'].includes(tool)) {
+          reply.error = { message: 'denied', errorCode: 'SHARE_DENIED' };
+          return;
+        }
+        delete reply.error;
+        reply.result = await rpc(tool, { ...args, vault, ...(tool === 'vault_status' ? { _workbench: true } : {}) });
+        if (tool === 'vault_status') {
+          reply.result.activeVault = { id, peer: 'win', name: 'Remote notes', exists: true };
+          reply.result.vaults = [reply.result.activeVault];
+        }
+      }
+    };
+  }, `
+    LocalWorkbench.prototype.supportsRemoteVaults = true;
+    const $ = selector => document.querySelector(selector);
+    const pause = (ms = 40) => new Promise(resolve => setTimeout(resolve, ms));
+    const shown = selector => $(selector) && !$(selector).classList.contains('hidden');
+    let step = 'start';
+    async function waitFor(name, test) {
+      step = name;
+      for (let n = 0; n < 200; n++) { if (test()) return; await pause(); }
+      throw Error(name);
+    }
+    (async () => {
+      await waitFor('catalog', () => document.body.classList.contains('reading') && $('#vault-select option[value^="cindy-remote:"]'));
+      await $('#btn-back').onclick();
+      $('#vault-select').value = $('#vault-select option[value^="cindy-remote:"]').value;
+      await $('#vault-select').onchange();
+      const row = () => $('#tree .tree-row[data-path="Plan.md"]');
+      await waitFor('tree', row);
+      ${pageScript}
+      document.body.dataset.remote = 'pass';
+    })().catch(error => { document.body.dataset.remote = 'failed at ' + step + ': ' + error.message; });
+  `);
+  await page.waitFor(/data-remote="/, 30000);
+  assert.equal(page.dom.match(/data-remote="([^"]*)"/)[1], 'pass');
+  return { page, id, asked, remoteCalls };
+}
+
+test('a vault on another computer shows who changed a note and lets the reader ask a partner', { skip: !chrome && 'no Chrome found' }, async t => {
+  const { id, asked, remoteCalls } = await openRemoteVault(t, { old: false }, `
+      await waitFor('dot', () => row().querySelector('.ai-dot'));
+      row().click();
+      await waitFor('marks', () => shown('#change-pill') && $('#change-pill-label').textContent.includes('Helper changed 1 place'));
+      if (!shown('#btn-ask') || shown('#btn-open-obs') || shown('#vault-write-settings')) throw Error('buttons');
+      $('#btn-ask').click();
+      await waitFor('partners', () => $('#ask-companion').value === 'bot-1' && !$('#btn-ask-send').disabled);
+      $('#ask-input').value = 'What is this?';
+      $('#ask-form').requestSubmit();
+      await waitFor('answer', () => $('#ask-thread').textContent.includes('the answer'));
+      if (!$('#ask-thread').textContent.includes('To have it change this note, tell it in its conversation')) throw Error('reminder');
+      $('#btn-ask-close').click();
+      $('#change-clear').click();
+      await waitFor('settled', () => !shown('#change-pill'));
+      await pause(300);
+      await $('#btn-back').onclick();
+      await waitFor('no dot', () => row() && !row().querySelector('.ai-dot'));
+  `);
+  assert.deepEqual([asked[0].vault, asked[0].notePath, asked[0].question], [id, 'Plan.md', 'What is this?']);
+  assert.ok(remoteCalls.includes('mark_changes_seen'));
+});
+
+test('a vault on a computer with an older plugin opens without marks or errors', { skip: !chrome && 'no Chrome found' }, async t => {
+  const { remoteCalls } = await openRemoteVault(t, { old: true }, `
+      row().click();
+      await waitFor('note', () => $('#doc .cm-content')?.textContent.includes('added by the partner'));
+      await pause(600);
+      if (shown('#change-pill') || document.querySelector('.ai-dot')) throw Error('marks');
+      if (/denied|failed|could not/i.test($('#status')?.textContent || '')) throw Error('status ' + $('#status').textContent);
+      $('#btn-back').click();
+      await waitFor('tree again', row);
+      await pause(600);
+  `);
+  // Told once, the page stops asking until it looks at the devices again.
+  const questions = remoteCalls.filter(tool => ['read_note_changes', 'list_unseen_changes'].includes(tool));
+  assert.ok(questions.length <= 2, questions.join(','));
+  assert.ok(!remoteCalls.includes('mark_changes_seen'));
 });

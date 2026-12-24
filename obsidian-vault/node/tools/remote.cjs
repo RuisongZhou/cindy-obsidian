@@ -5,7 +5,7 @@ const { sharingRules, sharingState } = require('../lib/sharing.cjs');
 const { discoverVaults } = require('../lib/vaults.cjs');
 const handlers = {
   ...require('./vault.cjs'), ...require('./notes-read.cjs'), ...require('./notes-write.cjs'),
-  ...require('./daily.cjs'),
+  ...require('./daily.cjs'), ...require('./changes.cjs'),
 };
 
 const fields = new Map([
@@ -19,6 +19,10 @@ const fields = new Map([
   ['read_note_image', ['path', 'reference', 'wiki', 'offset', 'revision', 'knownRevision', 'refresh']],
   ['resolve_links', ['targets', 'from', 'markdown']],
   ['write_receipt', ['method', 'idempotencyKey']],
+  // Who changed what. Marking a change as seen touches only the plugin's own records, so read-only vaults allow it.
+  ['read_note_changes', ['path', 'withBaseline']],
+  ['list_unseen_changes', []],
+  ['mark_changes_seen', ['path', 'upTo']],
   ['write_note', ['mode', 'path', 'content', 'idempotencyKey']],
   ['save_conflict_copy', ['path', 'content', 'idempotencyKey']],
   ['save_note_source', ['path', 'content', 'expectedMtimeMs', 'expectedRevision']],

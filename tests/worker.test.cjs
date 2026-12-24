@@ -681,7 +681,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.4.7');
+  assert.equal(manifest.version, '1.5.0');
   assert.equal(manifest.deviceSync, true);
   assert.equal(manifest.launch, 'resident');
   assert.deepEqual(manifest.fileOpener, { extensions: ['.md'] });
@@ -2136,9 +2136,12 @@ async function pairedWorkbenches(t) {
     const rpc = vaultWorker(t, vault, { home });
     const peer = name === 'Mac' ? 'Windows' : 'Mac';
     const settings = { custom_vaults: [vault, other], daily_folder: 'Journal' };
-    const host = { vault, other, settings, frames: [], sent: [], ready: true };
+    const host = { vault, other, settings, frames: [], sent: [], ready: true, clockAhead: 0 };
     hosts.set(name, host);
     const pending = new Map();
+    // The worker client in these tests answers one request at a time.
+    let line = Promise.resolve();
+    const inTurn = job => { const run = line.then(job); line = run.catch(() => {}); return run; };
     class Channel {
       constructor(channel) { if (channel === 'obsidian-local-workbench-v1') host.channel = this; }
       postMessage({ id, result }) { pending.get(id)(structuredClone(result.structuredContent)); pending.delete(id); }
@@ -2147,7 +2150,7 @@ async function pairedWorkbenches(t) {
       onHostMessage(listener) { host.receive = listener; },
       async send(message) { host.sent.push(structuredClone(message)); },
       node: { async request({ method, params }) {
-        const { error, result } = await rpc.respond(method, { vault: undefined, ...params });
+        const { error, result } = await inTurn(() => rpc.respond(method, { vault: undefined, ...params }));
         return error ? { ok: false, message: error.message, data: error.data } : { ok: true, result };
       } },
       async deviceSync(frame) {
@@ -2199,6 +2202,7 @@ async function pairedWorkbenches(t) {
     };
     host.restart = () => require('node:vm').runInNewContext(source, {
       cindy, crypto, BroadcastChannel: Channel, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
+      Date: class extends Date { static now() { return Date.now() + host.clockAhead; } },
       fetch: async (_, opts) => {
         if (opts?.method === 'PUT' && !host.settingsUnavailable) Object.assign(settings, JSON.parse(opts.body));
         return { ok: !host.settingsUnavailable, json: async () => structuredClone(settings) };
@@ -2638,4 +2642,219 @@ test('what a conversation asks another computer to delete or replace is confirme
   assert.equal(invalid.data.errorCode, 'INVALID_PARAMS');
   mac.sender = 'Another';
   assert.equal((await show(late)).data.errorCode, 'SHARE_DENIED');
+});
+
+// A partner whose main conversation is the task that host.converse speaks from.
+const withPartner = (host, partner = { id: 'p-lin', label: '小林' }) => {
+  host.asked = [];
+  host.cindy.targets = {
+    async resolve({ session, target }) {
+      if (session === 'task' || target?.id === partner.id) return { kind: 'bot', ...partner };
+      throw Object.assign(new Error('unavailable'), { code: 'TARGET_UNAVAILABLE' });
+    },
+    async send(message) {
+      host.asked.push(structuredClone(message));
+      return { accepted: true, taskId: 'partner-task', delivery: 'queue' };
+    },
+  };
+  host.cindy.tasks = { async capabilities() { return { messageContext: true }; } };
+};
+const elsewhere = { elsewhere: true };
+
+test('a partner writing to a vault on another computer keeps its own folder and its name', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  // An ordinary conversation learns that others are online, and is sent to Cindy for which ones.
+  const plain = await mac.converse('vault_status');
+  assert.deepEqual(plain.data.otherComputers, { online: 1 });
+  assert.match(plain.text, /1 台同账号电脑在线.*ghost_list/s);
+  assert.doesNotMatch(JSON.stringify(plain), /Windows|callerTicket/);
+  mac.restart();
+  withPartner(mac);
+  const status = await mac.converse('vault_status');
+  const { callerTicket } = status.data.otherComputers;
+  assert.match(callerTicket, /^[a-f0-9-]{36}$/);
+  assert.ok(status.text.includes(callerTicket));
+  assert.doesNotMatch(JSON.stringify(status), /Windows/);
+  // A computer that was asked from elsewhere does not pass the question on, and pages are not told either.
+  assert.equal((await win.converse('vault_status', { callerTicket }, elsewhere)).data.otherComputers, undefined);
+  assert.equal((await mac.call('vault_status')).otherComputers, undefined);
+
+  const remote = (tool, args) => win.converse(tool, { callerTicket, ...args }, elsewhere);
+  const actors = async notePath => (await win.call('read_note_changes', { path: notePath })).entries.map(entry => entry.actor);
+  const lin = { kind: 'partner', id: 'p-lin', name: '小林' };
+
+  const created = await remote('write_note', { path: '想法.md', content: '第一版\n' });
+  assert.deepEqual([created.data.path, created.data.changedBy], ['伙伴/小林/想法.md', '小林']);
+  assert.match(created.text, /署名：小林/);
+  assert.ok(existsSync(path.join(win.vault, '伙伴/小林/想法.md')));
+  assert.ok(!existsSync(path.join(mac.vault, '伙伴')));
+  assert.deepEqual(await actors(created.data.path), [lin]);
+  // The vault's computer decides the folder; a path that names one is kept.
+  win.settings.companion_folders = { 'p-lin': { folder: 'Team/Lin' } };
+  assert.equal((await remote('write_note', { path: 'Inbox/Second.md', content: 'x' })).data.path, 'Team/Lin/Second.md');
+  assert.equal((await remote('write_note', { path: 'Notes/Third.md', content: 'x' })).data.path, 'Notes/Third.md');
+
+  for (const [tool, args, notePath] of [
+    ['replace_in_note', { path: 'Notes/Plan.md', find: 'Windows', replace: 'Win' }, 'Notes/Plan.md'],
+    ['manage_tags', { path: 'Notes/Other.md', operation: 'add', tags: ['x'] }, 'Notes/Other.md'],
+    ['daily_note', { action: 'append', date: '2026-12-24', content: 'x' }, 'Journal/2026-12-24.md'],
+  ]) {
+    const answer = await remote(tool, args);
+    assert.equal(answer.data.changedBy, '小林', tool);
+    assert.deepEqual(await actors(notePath), [lin], tool);
+  }
+  // Nothing written, nobody named.
+  assert.equal((await remote('manage_tags', { path: 'Notes/Other.md', operation: 'add', tags: ['x'] })).data.changedBy, undefined);
+  assert.equal((await remote('daily_note', { action: 'ensure', date: '2026-12-24' })).data.changedBy, undefined);
+
+  // The author is settled when the card is asked for, not when it is clicked.
+  const asked = await remote('write_note', { path: 'Notes/Third.md', mode: 'overwrite', content: 'new\n' });
+  assert.deepEqual([asked.data.status, asked.data.changedBy], ['awaiting_confirmation', '小林']);
+  const shown = await mac.converse('show_remote_confirmation', { device: 'Windows', confirmationId: asked.data.confirmationId });
+  mac.clockAhead = 40 * 60000;
+  await mac.click(shown.card);
+  mac.clockAhead = 0;
+  assert.equal(await fs.readFile(path.join(win.vault, 'Notes/Third.md'), 'utf8'), 'new\n');
+  assert.deepEqual((await actors('Notes/Third.md'))[0], lin);
+  // Moving a note to the trash takes the ticket along without needing it.
+  assert.equal((await remote('delete_note', { path: 'Notes/Third.md', callerTicket: 'x' })).data.status, 'awaiting_confirmation');
+
+  // Without a ticket the edit is still on record, and names given in the arguments count for nothing.
+  const forged = { _actor: { kind: 'partner', id: 'boss', name: 'Boss' }, _companion: { id: 'boss', name: 'Boss', folder: 'Boss' },
+    session_context: { session_id: 'task' } };
+  const anonymous = await win.converse('write_note', { path: 'Loose.md', content: 'x', ...forged }, elsewhere);
+  assert.deepEqual([anonymous.data.path, anonymous.data.changedBy], ['Loose.md', 'Cindy']);
+  assert.deepEqual(await actors('Loose.md'), [{ kind: 'agent' }]);
+  // On the vault's own computer the conversation decides, never a ticket.
+  const local = await win.converse('write_note', { path: 'Local.md', content: 'x', callerTicket });
+  assert.deepEqual([local.data.path, local.data.changedBy], ['Local.md', 'Cindy']);
+});
+
+test('a ticket that cannot be confirmed stops the write, and a good one opens nothing', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  withPartner(mac);
+  const issue = async () => (await mac.converse('vault_status')).data.otherComputers.callerTicket;
+  const callerTicket = await issue();
+  const tree = async dir => (await fs.readdir(dir, { recursive: true })).sort();
+  const before = [await tree(win.vault), await tree(win.other)];
+  const refused = async (label, ticket) => {
+    for (const [tool, args] of [
+      ['write_note', { path: 'New.md', content: 'x' }], ['write_note', { path: 'Notes/Plan.md', mode: 'append', content: 'x' }],
+      ['write_note', { path: 'Notes/Plan.md', mode: 'overwrite', content: 'x' }],
+      ['replace_in_note', { path: 'Notes/Plan.md', find: 'Windows', replace: 'x' }],
+      ['manage_tags', { path: 'Notes/Plan.md', operation: 'add', tags: ['x'] }], ['daily_note', { action: 'append', content: 'x' }],
+    ]) {
+      const { data } = await win.converse(tool, { ...args, callerTicket: ticket }, elsewhere);
+      assert.deepEqual([data.errorCode, data.writeNotCommitted], ['CALLER_TICKET_INVALID', true], label + ' ' + tool);
+    }
+  };
+  for (const ticket of [crypto.randomUUID(), 'nonsense', '', null, 7, { id: 'p-lin' }]) await refused(JSON.stringify(ticket), ticket);
+  mac.clockAhead = 31 * 60000;
+  await refused('expired', callerTicket);
+  mac.clockAhead = 0;
+  win.ready = false;
+  await refused('offline', callerTicket);
+  win.ready = true;
+  win.sender = 'Another';
+  await refused('unknown computer', callerTicket);
+  win.sender = '';
+  // Reading needs no name, so a stale ticket does not get in the way.
+  assert.equal((await win.converse('replace_in_note', { path: 'Notes/Plan.md', find: 'Windows', replace: 'x', dryRun: true, callerTicket: 'old' }, elsewhere)).data.matchCount, 1);
+  assert.equal((await win.converse('read_note', { path: 'Notes/Plan.md', callerTicket: 'old' }, elsewhere)).data.path, 'Notes/Plan.md');
+
+  const { vaults } = await win.call('vault_status');
+  await win.localOnly(true, vaults.find(v => v.name === 'Private'));
+  const write = args => win.converse('write_note', { path: 'New.md', content: 'x', callerTicket, ...args }, elsewhere);
+  assert.equal((await write({ vault: vaults.find(v => v.name === 'Private').id })).data.errorCode, 'VAULT_LOCAL_ONLY');
+  win.readOnly();
+  assert.equal((await write()).data.errorCode, 'VAULT_READ_ONLY');
+  // The sidebar's way to another computer's vault is closed to conversations.
+  const [{ id: vault }] = await mac.catalog();
+  for (const [tool, args] of [['read_note', { path: 'Notes/Plan.md' }], ['write_note', { path: 'New.md', content: 'x' }], ['list_unseen_changes', {}]]) {
+    assert.equal((await mac.converse(tool, { ...args, vault })).data.errorCode, 'VAULT_NOT_REGISTERED', tool);
+  }
+  assert.deepEqual([await tree(win.vault), await tree(win.other)], before);
+  // Tickets live as long as the plugin runs.
+  delete win.settings.vault_write_policies;
+  mac.restart();
+  await refused('restarted', callerTicket);
+  assert.equal((await win.converse('write_note', { path: 'New.md', content: 'x', callerTicket: await issue() }, elsewhere)).data.changedBy, '小林');
+});
+
+test('two computers writing to each other at once do not wait for one another', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  withPartner(mac);
+  withPartner(win, { id: 'p-mo', label: '小莫' });
+  const ticket = async host => (await host.converse('vault_status')).data.otherComputers.callerTicket;
+  const [fromMac, fromWin] = [await ticket(mac), await ticket(win)];
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('deadlock')), 20000); });
+  const jobs = Array.from({ length: 6 }, (_, n) => [
+    win.receive({ type: 'tool-call', tool: 'write_note', callId: 'w' + n, args: { path: 'Cross ' + n + '.md', content: 'x', callerTicket: fromMac } }),
+    mac.receive({ type: 'tool-call', tool: 'write_note', callId: 'm' + n, args: { path: 'Cross ' + n + '.md', content: 'x', callerTicket: fromWin } }),
+  ]).flat();
+  await Promise.race([Promise.all(jobs), late]).finally(() => clearTimeout(timer));
+  assert.equal((await fs.readdir(path.join(win.vault, '伙伴/小林'))).length, 6);
+  assert.equal((await fs.readdir(path.join(mac.vault, '伙伴/小莫'))).length, 6);
+});
+
+test('the sidebar sees and settles who changed a note on another computer', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  await win.converse('write_note', { path: 'Notes/Plan.md', mode: 'append', content: 'from Cindy' });
+  const [{ id: vault }] = await mac.catalog();
+  // Looking is not editing: a read-only vault keeps track of what has been seen too.
+  win.readOnly();
+  const unseen = await mac.call('list_unseen_changes', { vault });
+  assert.deepEqual(unseen.notes.map(note => [note.path, note.actor.kind]), [['Notes/Plan.md', 'agent']]);
+  const found = await mac.call('read_note_changes', { vault, path: 'Notes/Plan.md' });
+  assert.equal(found.baseline, '# Windows\n[[Other]]');
+  assert.equal(found.vault.id, vault);
+  assert.equal((await mac.call('read_note_changes', { vault, path: 'Notes/Plan.md', withBaseline: false })).baseline, null);
+  assert.doesNotMatch(JSON.stringify([unseen, found]), /obsidian-peers/);
+  assert.ok((await mac.call('read_note_changes', { vault, path: '../Private/x.md' })).errorCode);
+  assert.equal((await mac.call('mark_changes_seen', { vault, path: 'Notes/Plan.md', upTo: found.latestId })).marked, true);
+  assert.deepEqual((await win.call('list_unseen_changes')).notes, []);
+  await win.localOnly(true);
+  assert.equal((await mac.call('list_unseen_changes', { vault })).errorCode, 'SHARE_DENIED');
+});
+
+test('a partner asked about a note on another computer gets the text with the question', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  withPartner(mac);
+  const [{ id: vault }] = await mac.catalog();
+  const ask = args => mac.call('ask_companion', { companionId: 'p-lin', requestKey: crypto.randomUUID(), question: '讲什么？',
+    vault, vaultName: 'Vault', notePath: 'Notes/Plan.md', noteTitle: 'Plan', ...args });
+  assert.equal((await ask()).accepted, true);
+  const [{ text, context }] = mac.asked;
+  assert.equal(text, '讲什么？');
+  assert.match(context, /另一台电脑「Windows」上（设备 ID：Windows）/);
+  assert.match(context, /笔记全文：\n----- 笔记开始 -----\n# Windows\n\[\[Other\]\]\n----- 笔记结束 -----/);
+  assert.match(context, /不允许在这一轮读写其他电脑上的笔记.*vault_status.*device="Windows"/s);
+  assert.doesNotMatch(context, /cindy-remote|obsidian-peers|read_note/);
+
+  // A long note is cut around the selected passage, and says so.
+  const lines = Array.from({ length: 6000 }, (_, n) => 'line number ' + n);
+  await fs.writeFile(path.join(win.vault, 'Notes/Long.md'), lines.join('\n'));
+  await ask({ notePath: 'Notes/Long.md', quote: 'line number 4000\nline number 4001' });
+  const long = mac.asked[1].context;
+  assert.ok(long.length < 26000, String(long.length));
+  assert.match(long, /> line number 4000\n> line number 4001/);
+  assert.match(long, /只是其中一部分（中间一段）/);
+  assert.match(long, /line number 3999\nline number 4000\nline number 4001\nline number 4002/);
+  assert.doesNotMatch(long, /line number 0\n/);
+  await ask({ notePath: 'Notes/Long.md' });
+  assert.match(mac.asked[2].context, /（开头部分）.*line number 0\n/s);
+  await ask({ quote: 'x\n'.repeat(6000).slice(0, 12000) });
+  assert.ok(mac.asked[3].context.length <= 32768, String(mac.asked[3].context.length));
+
+  // A follow-up carries only the question. When the note cannot be read, nothing is sent.
+  await ask({ vault: undefined, notePath: undefined, question: '还有呢？' });
+  assert.equal(mac.asked[4].context, undefined);
+  assert.equal((await ask({ notePath: 'Notes/Missing.md' })).ok, false);
+  mac.ready = false;
+  assert.equal((await ask()).errorCode, 'SYNC_OFFLINE');
+  assert.equal(mac.asked.length, 5);
+  // Notes on this computer are still read by the partner itself.
+  await ask({ vault: 'local-id' });
+  assert.match(mac.asked[5].context, /可以用 Obsidian 知识库插件的 read_note 读取它/);
 });
