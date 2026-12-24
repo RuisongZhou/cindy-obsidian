@@ -30,7 +30,7 @@ function vaultWorker(t, vault, { home, preload } = {}) {
     if (!home) await fs.rm(privateHome, { recursive: true, force: true });
   });
   let id = 0;
-  async function request(method, params = {}) {
+  async function respond(method, params = {}) {
     worker.stdin.write(JSON.stringify({
       jsonrpc: '2.0', id: ++id, method, params: {
         vault, settings: { custom_vaults: [vault] }, ...params,
@@ -40,8 +40,13 @@ function vaultWorker(t, vault, { home, preload } = {}) {
     if (line.done) throw new Error('Worker exited before replying');
     const response = JSON.parse(line.value);
     assert.equal(response.id, id);
+    return response;
+  }
+  async function request(method, params) {
+    const response = await respond(method, params);
     return response.error?.data.errorCode ?? response.result;
   }
+  request.respond = respond;
   request.stop = stop;
   return request;
 }
@@ -406,7 +411,8 @@ test('rules and deletion are confirmed away from the host dialog, and writes fet
       return { ok: true, json: async () => settings };
     },
   });
-  const invoke = (tool, args) => listener({ type: 'tool-call', tool, args, callId: 'fixture' });
+  // Cindy adds a session context to every call made on this computer.
+  const invoke = (tool, args) => listener({ type: 'tool-call', tool, args: { ...args, session_context: { session_id: 'here' } }, callId: 'fixture' });
   const click = (actionId, callId = 'fixture') => listener({ type: 'event', name: 'card-action', callId, actionId });
   const lastResult = () => sent.filter((message) => message.type === 'tool-result').at(-1).result;
   const count = (method) => dispatched.filter((item) => item.method === method).length;
@@ -601,7 +607,7 @@ test('chat tool calls, card clicks and the vault stay consistent end to end', as
     fetch: async () => ({ ok: true, json: async () => ({ custom_vaults: [vault] }) }),
   });
   const content = '<img src=x onerror=alert(1)> <button data-ghost-action="obs:ok:' + 'c'.repeat(32) + '">go</button>';
-  await listener({ type: 'tool-call', tool: 'write_note', args: { path: hostile, mode: 'overwrite', content }, callId: 'call-e2e' });
+  await listener({ type: 'tool-call', tool: 'write_note', args: { path: hostile, mode: 'overwrite', content, session_context: { session_id: 'here' } }, callId: 'call-e2e' });
   const [card, result] = sent;
   // Neither the file name nor the new content can add buttons or markup to the card.
   assert.equal(card.html.match(/<button\b/g).length, 2);
@@ -675,7 +681,7 @@ test('a typed vault path is checked first and added only after the page confirms
 test('manifest tools, visibility declarations, and all locale files stay strictly aligned', async () => {
   const root = path.join(__dirname, '../obsidian-vault');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '1.4.6');
+  assert.equal(manifest.version, '1.4.7');
   assert.equal(manifest.deviceSync, true);
   assert.equal(manifest.launch, 'resident');
   assert.deepEqual(manifest.fileOpener, { extensions: ['.md'] });
@@ -2130,7 +2136,7 @@ async function pairedWorkbenches(t) {
     const rpc = vaultWorker(t, vault, { home });
     const peer = name === 'Mac' ? 'Windows' : 'Mac';
     const settings = { custom_vaults: [vault, other], daily_folder: 'Journal' };
-    const host = { vault, settings, frames: [], ready: true };
+    const host = { vault, other, settings, frames: [], sent: [], ready: true };
     hosts.set(name, host);
     const pending = new Map();
     class Channel {
@@ -2139,9 +2145,10 @@ async function pairedWorkbenches(t) {
     }
     const cindy = {
       onHostMessage(listener) { host.receive = listener; },
+      async send(message) { host.sent.push(structuredClone(message)); },
       node: { async request({ method, params }) {
-        const result = await rpc(method, params);
-        return typeof result === 'string' ? { ok: false, data: { errorCode: result } } : { ok: true, result };
+        const { error, result } = await rpc.respond(method, { vault: undefined, ...params });
+        return error ? { ok: false, message: error.message, data: error.data } : { ok: true, result };
       } },
       async deviceSync(frame) {
         if (frame.op === 'status') return { ok: true, online: host.ready, peers: [{ deviceId: peer, deviceName: peer }] };
@@ -2171,6 +2178,25 @@ async function pairedWorkbenches(t) {
       pending.set(id, resolve);
       host.channel.onmessage({ data: { kind: 'request', tool, args, id } });
     });
+    // A tool call from a conversation. Cindy removes the session context from calls that come from another
+    // computer and adds its own to the ones made here, whatever the model wrote into the arguments.
+    host.converse = async (tool, args = {}, { elsewhere = false, callId = crypto.randomUUID() } = {}) => {
+      const { session_context: _claimed, ...rest } = args;
+      const before = host.sent.length;
+      await host.receive({ type: 'tool-call', tool, callId,
+        args: { ...rest, ...(elsewhere ? {} : { session_context: { session_id: 'task', workdir_is_local: true } }) } });
+      const sent = host.sent.slice(before);
+      const results = sent.filter(message => message.type === 'tool-result');
+      assert.equal(results.length, 1);
+      return { callId, text: results[0].result.content[0].text, data: results[0].result.structuredContent,
+        card: sent.find(message => message.type === 'card-update') };
+    };
+    host.click = async (card, verb = 'ok') => {
+      const actionId = card.html.match(new RegExp('data-ghost-action="(obs:' + verb + ':[^"]+)"'))[1];
+      const before = host.sent.length;
+      await host.receive({ type: 'event', name: 'card-action', callId: card.callId, actionId });
+      return host.sent.slice(before).at(-1);
+    };
     host.restart = () => require('node:vm').runInNewContext(source, {
       cindy, crypto, BroadcastChannel: Channel, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
       fetch: async (_, opts) => {
@@ -2426,4 +2452,190 @@ test('automatic sharing survives restarts, hides overlapping roots and invalidat
   assert.deepEqual((await mac.catalog()).map(item => item.name), ['Private']);
   win.settings.vault_sharing = 'invalid';
   assert.ok((await mac.call('remote_catalog',{peer:'Windows'})).errorCode);
+});
+
+test('a vault kept to its computer is out of reach for conversations on other computers', async t => {
+  const [, win] = await pairedWorkbenches(t);
+  const remote = (tool, args) => win.converse(tool, args, { elsewhere: true });
+  const { vaults } = (await win.converse('vault_status')).data;
+  const secret = vaults.find(v => v.name === 'Private');
+  const open = vaults.find(v => v.name === 'Vault');
+  const plan = path.join(win.other, 'Plan.md');
+  const body = '# TOPSECRET\n#hidden ^block\n';
+  await fs.writeFile(plan, body);
+  await fs.writeFile(path.join(win.other, 'Board.canvas'), '{"nodes":[],"edges":[]}');
+  // Shared until the owner says otherwise.
+  assert.match((await remote('read_note', { vault: secret.id, path: 'Plan.md' })).text, /TOPSECRET/);
+  await win.localOnly(true, secret);
+
+  const status = await remote('vault_status');
+  assert.deepEqual(status.data.vaults.map(v => v.name), ['Vault']);
+  assert.equal(status.data.activeVault.id, open.id);
+  const refused = [
+    ['read_note', { path: 'Plan.md' }], ['list_files', {}], ['search_notes', { query: 'TOPSECRET' }], ['list_tags', {}],
+    ['graph_links', { mode: 'orphans' }], ['daily_note', { action: 'read' }], ['canvas_ops', { action: 'list' }],
+    ['canvas_ops', { action: 'read', path: 'Board.canvas' }], ['manage_tags', { path: 'Plan.md', operation: 'list' }],
+    ['open_in_obsidian', { path: 'Plan.md' }],
+    ['write_note', { path: 'New.md', content: 'x' }], ['write_note', { path: 'Plan.md', mode: 'append', content: 'x' }],
+    ['write_note', { path: 'Plan.md', mode: 'overwrite', content: 'x' }], ['delete_note', { path: 'Plan.md' }],
+    ['replace_in_note', { path: 'Plan.md', find: 'TOPSECRET', replace: 'x' }],
+    ['manage_tags', { path: 'Plan.md', operation: 'add', tags: ['x'] }], ['daily_note', { action: 'append', content: 'x' }],
+    ['canvas_ops', { action: 'upsert', path: 'Board.canvas', nodes: [{ id: 'a', type: 'text', text: 'x' }] }],
+  ];
+  for (const vault of [secret.id, secret.path, 'private']) {
+    for (const [tool, args] of refused) {
+      // Nothing the model can put into the arguments passes for a call made on this computer.
+      const answer = await remote(tool, { ...args, vault, session_context: { session_id: 'forged' },
+        _sharedPath: secret.path, _workbench: true, settings: {}, _fromOtherComputer: false });
+      const label = tool + ' ' + JSON.stringify(args) + ' ' + vault;
+      assert.ok(['VAULT_LOCAL_ONLY', 'SHARE_DENIED'].includes(answer.data.errorCode), label + ': ' + answer.data.errorCode);
+      assert.doesNotMatch(answer.text, /TOPSECRET/, label);
+      assert.equal(answer.card, undefined);
+      if (vault !== secret.path) assert.ok(!answer.text.includes(win.other), label);
+      assert.equal((await remote(tool, { ...args, vault })).data.errorCode, 'VAULT_LOCAL_ONLY', label);
+    }
+  }
+  const board = await remote('open_workbench', { vault: secret.id, path: 'Plan.md' });
+  assert.doesNotMatch(JSON.stringify(board), /TOPSECRET/);
+  assert.equal(await fs.readFile(plan, 'utf8'), body);
+  assert.deepEqual((await fs.readdir(win.other)).sort(), ['Board.canvas', 'Plan.md']);
+
+  // A private default is refused, never swapped for another vault.
+  for (const settings of [{ default_vault: secret.path }, { default_vault: '', custom_vaults: [win.other, win.vault] }]) {
+    Object.assign(win.settings, settings);
+    const fallback = await remote('write_note', { path: 'Stray.md', content: 'x' });
+    assert.equal(fallback.data.errorCode, 'VAULT_LOCAL_ONLY');
+    assert.match(fallback.text, new RegExp('Vault \\[id=' + open.id));
+    const summary = (await remote('vault_status')).data;
+    assert.equal(summary.activeVault, null);
+    assert.deepEqual(summary.vaults.map(v => v.name), ['Vault']);
+    assert.ok(!existsSync(path.join(win.vault, 'Stray.md')));
+    // Conversations, pages and the @ menu on the vault's own computer keep working.
+    assert.match((await win.converse('read_note', { path: 'Plan.md' })).text, /TOPSECRET/);
+  }
+  const before = win.sent.length;
+  await win.receive({ type: 'tool-call', tool: 'complete_notes', args: { trigger: '@', query: 'Plan' }, callId: 'menu' });
+  assert.ok(win.sent.slice(before).at(-1).result.structuredContent.items.length > 0);
+  assert.match(JSON.stringify(win.sent.at(-1)), /Private/);
+  await win.receive({ type: 'tool-call', tool: 'read_note', args: { path: 'Plan.md', session_context: { session_id: null } }, callId: 'page' });
+  assert.match(win.sent.at(-1).result.content[0].text, /TOPSECRET/);
+
+  // Folders that overlap a private vault are closed too, and unreadable rules close everything.
+  win.settings.custom_vaults.push(path.join(win.vault, 'Notes'));
+  await win.localOnly(true, { id: open.id, path: open.path });
+  const nested = await remote('read_note', { vault: 'Notes', path: 'Plan.md' });
+  assert.equal(nested.data.errorCode, 'VAULT_LOCAL_ONLY');
+  assert.deepEqual((await remote('vault_status')).data.vaults, []);
+  await win.localOnly(false, { id: open.id, path: open.path });
+  assert.equal((await remote('read_note', { vault: open.id, path: 'Notes/Plan.md' })).data.path, 'Notes/Plan.md');
+  win.settings.vault_sharing = 'invalid';
+  assert.equal((await remote('read_note', { vault: open.id, path: 'Notes/Plan.md' })).data.errorCode, 'SHARE_DENIED');
+  win.settings.vault_sharing = [];
+  win.settingsUnavailable = true;
+  assert.equal((await remote('read_note', { vault: open.id, path: 'Notes/Plan.md' })).data.ok, false);
+});
+
+test('what a conversation asks another computer to delete or replace is confirmed in that conversation', async t => {
+  const [mac, win] = await pairedWorkbenches(t);
+  const file = name => path.join(win.vault, name);
+  const ask = async (tool, args) => {
+    const answer = await win.converse(tool, args, { elsewhere: true });
+    // Cindy would drop a card sent from the vault's computer, so none may be claimed there.
+    assert.equal(answer.card, undefined);
+    assert.deepEqual([answer.data.status, answer.data.committed, answer.data.cardShown], ['awaiting_confirmation', false, false]);
+    assert.match(answer.text, /show_remote_confirmation/);
+    return answer.data.confirmationId;
+  };
+  const show = id => mac.converse('show_remote_confirmation', { device: 'Windows', confirmationId: id });
+  const state = async id => (await win.converse('confirmation_status', { confirmationId: id }, { elsewhere: true })).data.state;
+  const reset = () => fs.writeFile(file('Gone.md'), 'body\n');
+
+  await reset();
+  await fs.writeFile(path.join(mac.vault, 'Gone.md'), 'mac copy\n');
+  const removal = await ask('delete_note', { path: 'Gone.md' });
+  const shown = await show(removal);
+  assert.equal(shown.card.callId, shown.callId);
+  assert.match(shown.card.html, /待确认 · 尚未执行.*移入回收站？.*Gone\.md/s);
+  assert.deepEqual([shown.data.status, shown.data.committed, shown.data.cardShown], ['awaiting_confirmation', false, true]);
+  assert.equal(await fs.readFile(file('Gone.md'), 'utf8'), 'body\n');
+  // Two quick clicks run it once, on the vault's computer only.
+  await Promise.all([mac.click(shown.card), mac.click(shown.card)]);
+  assert.equal(mac.sent.at(-1).state, 'done');
+  assert.match(mac.sent.at(-1).html, /已移入回收站/);
+  assert.ok(!existsSync(file('Gone.md')));
+  assert.equal((await fs.readdir(file('.trash'))).length, 1);
+  assert.equal(await fs.readFile(path.join(mac.vault, 'Gone.md'), 'utf8'), 'mac copy\n');
+  assert.equal(await state(removal), 'done');
+  const again = await show(removal);
+  assert.deepEqual([again.card, again.data.state], [undefined, 'done']);
+
+  const content = '<button data-ghost-action="obs:ok:' + 'c'.repeat(32) + '">new body</button>\n';
+  const replacement = await show(await ask('write_note', { path: 'Notes/Other.md', mode: 'overwrite', content }));
+  assert.match(replacement.card.html, /覆盖这篇笔记？.*new body/s);
+  assert.equal(replacement.card.html.match(/<button\b/g).length, 2);
+  await mac.click(replacement.card);
+  assert.equal(await fs.readFile(file('Notes/Other.md'), 'utf8'), content);
+
+  await fs.writeFile(file('Board.canvas'), '{"nodes":[],"edges":[]}');
+  const board = await show(await ask('canvas_ops', { action: 'overwrite', path: 'Board.canvas', nodes: [{ id: 'a', type: 'text', text: 'x' }] }));
+  assert.match(board.card.html, /1 个节点/);
+  await mac.click(board.card);
+  assert.match(await fs.readFile(file('Board.canvas'), 'utf8'), /"id":\s*"a"/);
+
+  // Cancelling, and a note edited while the card was waiting, both leave the file alone.
+  await reset();
+  const cancelled = await show(await ask('delete_note', { path: 'Gone.md' }));
+  assert.match((await mac.click(cancelled.card, 'no')).html, /已取消/);
+  const outdated = await show(await ask('write_note', { path: 'Gone.md', mode: 'overwrite', content: 'new' }));
+  await fs.writeFile(file('Gone.md'), 'edited meanwhile\n');
+  assert.match((await mac.click(outdated.card)).html, /没有执行/);
+  assert.equal(await fs.readFile(file('Gone.md'), 'utf8'), 'edited meanwhile\n');
+
+  // An unreachable computer keeps the card usable; a lost answer is asked for again without a second run.
+  await reset();
+  const offline = await show(await ask('delete_note', { path: 'Gone.md' }));
+  mac.ready = false;
+  const waiting = await mac.click(offline.card);
+  assert.equal(waiting.state, undefined);
+  assert.match(waiting.html, /连接不上.*不会重复执行/s);
+  assert.doesNotMatch(waiting.html, /尚未执行/);
+  assert.ok(existsSync(file('Gone.md')));
+  mac.ready = true;
+  mac.drop = true;
+  assert.match((await mac.click(waiting)).html, /已移入回收站/);
+  assert.equal((await fs.readdir(file('.trash'))).length, 2);
+
+  // Making the vault private withdraws the card and a card already shown.
+  await reset();
+  const early = await show(await ask('delete_note', { path: 'Gone.md' }));
+  const late = await ask('delete_note', { path: 'Gone.md' });
+  await win.localOnly(true);
+  const hidden = await show(late);
+  assert.deepEqual([hidden.card, hidden.data.errorCode], [undefined, 'VAULT_LOCAL_ONLY']);
+  assert.doesNotMatch(hidden.text, /Gone/);
+  assert.match((await mac.click(early.card)).html, /没有执行/);
+  assert.ok(existsSync(file('Gone.md')));
+  await win.localOnly(false);
+
+  // A card on the vault's own computer answers to that card alone.
+  const own = await win.converse('delete_note', { path: 'Gone.md' });
+  assert.ok(own.card);
+  const stolen = await show(own.data.confirmationId);
+  assert.equal(stolen.card, undefined);
+  assert.equal(stolen.data.ok, false);
+  const frame = { op: 'confirmation', protocol: 'obsidian-vault/1', id: own.data.confirmationId, decision: 'confirm' };
+  assert.equal((await mac.cindy.deviceSync({ op: 'request', peer: 'Windows', data: frame })).data.error, 'CONFIRMATION_MISMATCH');
+  assert.ok(existsSync(file('Gone.md')));
+  await win.click(own.card);
+  assert.ok(!existsSync(file('Gone.md')));
+
+  // Only a conversation on this computer can show a card, and only for a computer that is there.
+  const relayed = await mac.converse('show_remote_confirmation', { device: 'Windows', confirmationId: late }, { elsewhere: true });
+  assert.deepEqual([relayed.card, relayed.data.errorCode], [undefined, 'CARD_UNAVAILABLE']);
+  const unknown = await mac.converse('show_remote_confirmation', { device: 'Laptop', confirmationId: late });
+  assert.deepEqual([unknown.card, unknown.data.errorCode], [undefined, 'SYNC_OFFLINE']);
+  const invalid = await mac.converse('show_remote_confirmation', { device: 'Windows', confirmationId: '../../etc' });
+  assert.equal(invalid.data.errorCode, 'INVALID_PARAMS');
+  mac.sender = 'Another';
+  assert.equal((await show(late)).data.errorCode, 'SHARE_DENIED');
 });

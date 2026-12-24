@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const obsidianCli = require('../obsidian-cli.cjs');
 const { makeError } = require('./errors.cjs');
 const { safeRealpath } = require('./paths.cjs');
+const { sharedVaults } = require('./sharing.cjs');
 
 // How a vault is identified in tool results.
 const vaultRef = (vault) => ({ id: vault.id, name: vault.name, path: vault.path });
@@ -27,7 +28,7 @@ function getObsidianConfigCandidates() {
   return list;
 }
 
-function discoverVaults(settings = {}) {
+function registeredVaults(settings) {
   const extraVaults = settings.custom_vaults ?? settings.customVaults;
   const byReal = new Map();
 
@@ -93,39 +94,60 @@ function discoverVaults(settings = {}) {
   });
 }
 
+// main.js marks the settings it passes along for a call from another computer. Every tool finds its vault
+// here, so none of them can list, read or change a vault that is kept to this computer.
+const visibleVaults = (settings, registered) =>
+  (settings._fromOtherComputer === true ? sharedVaults(settings, registered) : registered);
+
+const discoverVaults = (settings = {}) => visibleVaults(settings, registeredVaults(settings));
+
+function findVaults(vaults, query) {
+  const byId = vaults.find((v) => v.id === query);
+  if (byId) return [byId];
+  const qReal = path.isAbsolute(query) ? (safeRealpath(query) || path.resolve(query)) : null;
+  if (qReal) {
+    const byPath = vaults.find((v) => v.path === qReal || v.configuredPath === path.resolve(query));
+    if (byPath) return [byPath];
+  }
+  return vaults.filter((v) => v.name.toLowerCase() === query.toLowerCase());
+}
+
 function resolveVault(params = {}) {
   const settings = params.settings && typeof params.settings === 'object' ? params.settings : {};
-  const vaults = discoverVaults(settings);
+  const registered = registeredVaults(settings);
+  const vaults = visibleVaults(settings, registered);
   const existing = vaults.filter((v) => v.exists);
+  // Vaults that are only missing because this call comes from another computer.
+  const keptHere = registered.filter((v) => v.exists && !existing.includes(v));
+  const available = () => existing.map((v) => v.name + ' [id=' + v.id + ']').join(', ') || '无';
 
   const explicitReq = typeof params.vault === 'string' ? params.vault.trim() : '';
   const defaultSetting = typeof (settings.default_vault ?? settings.defaultVault) === 'string'
     ? String(settings.default_vault ?? settings.defaultVault).trim()
     : '';
 
+  const defaultKeptHere = () => '那台电脑的默认知识库设为「仅本机可用」，不能从其他电脑访问。' +
+    (existing.length ? '请用 vault 指定其他知识库: ' + available() : '那台电脑没有向其他电脑共享的知识库。');
+
   const matchRegistered = (query, sourceLabel) => {
-    const byId = existing.find((v) => v.id === query);
-    if (byId) return byId;
-    const qReal = path.isAbsolute(query) ? (safeRealpath(query) || path.resolve(query)) : null;
-    if (qReal) {
-      const byPath = existing.find((v) => v.path === qReal || v.configuredPath === path.resolve(query));
-      if (byPath) return byPath;
-    }
-    const byName = existing.filter((v) => v.name.toLowerCase() === query.toLowerCase());
-    if (byName.length === 1) return byName[0];
-    if (byName.length > 1) {
+    const found = findVaults(existing, query);
+    if (found.length === 1) return found[0];
+    if (found.length > 1) {
       throw makeError(
         'VAULT_AMBIGUOUS',
-        '存在多个同名知识库 "' + query + '"，请改传具体的知识库 ID: ' + byName.map((v) => v.id + ' (' + v.path + ')').join(', ')
+        '存在多个同名知识库 "' + query + '"，请改传具体的知识库 ID: ' + found.map((v) => v.id + ' (' + v.path + ')').join(', ')
       );
     }
-    const availableDesc = existing.map((v) => v.name + ' [id=' + v.id + ']').join(', ') || '无';
+    if (findVaults(keptHere, query).length) {
+      throw makeError('VAULT_LOCAL_ONLY', sourceLabel === 'default' ? defaultKeptHere()
+        : '这个知识库设为「仅本机可用」，或与这样的知识库重叠，不能从其他电脑访问。请在知识库所在电脑上操作，或在那台电脑的侧栏设置「跨设备共享」中取消勾选。');
+    }
     throw makeError(
       'VAULT_NOT_REGISTERED',
       (sourceLabel === 'default'
         ? '插件设置中的默认知识库 "' + query + '" 不存在或未注册。'
         : '未找到已注册的知识库 "' + query + '"（出于安全限制，不允许直接传入未在 Obsidian 或插件设置中登记的任意目录）。') +
-      ' 当前可用知识库: ' + availableDesc
+      ' 当前可用知识库: ' + available()
     );
   };
 
@@ -139,6 +161,10 @@ function resolveVault(params = {}) {
   }
   if (defaultSetting) {
     return { vault: matchRegistered(defaultSetting, 'default'), vaults };
+  }
+  // Never fall through to a different vault than the one this request means on this computer.
+  if (keptHere.includes(registered.find((v) => v.exists))) {
+    throw makeError('VAULT_LOCAL_ONLY', defaultKeptHere());
   }
   if (existing.length > 0) {
     return { vault: existing[0], vaults };

@@ -26,9 +26,11 @@ Both computers must be online and signed into the same Cindy account. Use deskto
 
 1. Trusted computers on your account can access vaults registered with Obsidian or the plugin by default. No per-device approval is needed, even after restarting the plugin.
 2. Pick a vault under its computer name in the sidebar to browse folders, search, read and follow links. The owner computer determines dates and file locations. Its read-only and folder rules apply to creating and editing notes, daily entries and tasks.
-3. To restrict access, select a local vault on the owner computer and check **This computer only** under **Device sharing** in the sidebar settings. This also pauses remote access to registered vaults above or below it in the folder tree. Other computers may still display content already received. After you enable sharing again, select the vault again on the other computer.
+3. To restrict access, select a local vault on the owner computer and check **This computer only** under **Device sharing** in the sidebar settings. This also pauses remote access to registered vaults above or below it in the folder tree, and conversations on other computers cannot read or change them either (version 1.4.7 or later). Other computers may still display content already received. After you enable sharing again, select the vault again on the other computer.
 
-There is no offline replica. Keep unsaved text in the editor if disconnected and check the original note and receipts before retrying. Remote vaults exclude external application launches, partner questions, partner edit history and changes to owner settings. Chat tools and shortcuts continue to use the computer running the task.
+There is no offline replica. Keep unsaved text in the editor if disconnected and check the original note and receipts before retrying. Remote vaults exclude external application launches, partner questions, partner edit history and changes to owner settings. By default, chat tools and shortcuts use the computer running the task.
+
+From Cindy 0.1.204, you can also ask Cindy in a conversation to work on a vault on another computer. When it wants to trash a note, overwrite one or replace a board there, the confirmation card appears in your current conversation, and that computer runs the operation after you click. Both computers need version 1.4.7 or later of the plugin from the same source.
 
 ## Remote editing and downloads
 

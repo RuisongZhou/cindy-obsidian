@@ -27,7 +27,7 @@ async function getSettings(force = false, mustRead = false) {
   } catch {
     // ignore
   }
-  if (mustRead) throw new Error('无法读取最新写入规则，本次修改已取消。');
+  if (mustRead) throw new Error('无法读取最新的知识库设置，本次操作已取消。');
   return cachedSettings || {};
 }
 
@@ -273,6 +273,12 @@ function includeTemporary(settings, paths) {
   return { ...settings, custom_vaults: [...(Array.isArray(existing) ? existing : []), ...paths] };
 }
 
+// Calls that reached this computer from a conversation on another one. Cindy gives every call from a task or
+// page on this computer a session context and strips it from calls that come from elsewhere, so nothing in the
+// arguments of such a call can make it look local.
+const callsFromElsewhere = new Set();
+const asOtherComputer = (settings) => ({ ...settings, _fromOtherComputer: true });
+
 async function callWorker(method, params, callId, timeoutMs = 45000) {
   const action = params?.action;
   const mutates = method === 'write_note' || method === 'save_note_source' || method === 'delete_note' || method === 'resolve_confirmation' ||
@@ -282,7 +288,9 @@ async function callWorker(method, params, callId, timeoutMs = 45000) {
     (method === 'daily_note' && Boolean(action) && action !== 'read') ||
     (method === 'canvas_ops' && Boolean(action) && action !== 'read' && action !== 'list');
   const run = async () => {
-    const strict = mutates || method === 'inspect_write_target' || method === 'inspect_vault_write_policy' ||
+    const elsewhere = callsFromElsewhere.has(callId);
+    // Without the latest rules a call from elsewhere could reach a vault that was just made private.
+    const strict = mutates || elsewhere || method === 'inspect_write_target' || method === 'inspect_vault_write_policy' ||
       method === 'request_confirmation';
     let settings = await getSettings(strict, strict);
     const temporary = !callId && temporaryVaults.get(params?.vault);
@@ -290,6 +298,7 @@ async function callWorker(method, params, callId, timeoutMs = 45000) {
       settings = includeTemporary(settings, [temporary]);
       params = { ...params, _sharedPath: temporary };
     }
+    if (elsewhere) settings = asOtherComputer(settings);
     return cindy.node.request({
       method,
       params: { ...(params || {}), settings },
@@ -431,10 +440,10 @@ const cardDot = (tone, size = 7) => '<span style="display:inline-block;flex:none
 
 // Cindy ticks the card's header as soon as the tool call returns, before anything has run, so a card
 // that is still waiting says so ahead of everything else.
-const CARD_PENDING_BADGE = '<div style="display:inline-flex;align-items:center;gap:7px;margin-bottom:10px;padding:3px 10px 3px 8px;' +
+const cardWaitingBadge = (text) => '<div style="display:inline-flex;align-items:center;gap:7px;margin-bottom:10px;padding:3px 10px 3px 8px;' +
   'border-radius:999px;border:1px solid ' + CARD_TONES.warning.ring + ';background:' + CARD_TONES.warning.tint +
   ';color:' + CARD_TONES.warning.accent + ';font-size:11.5px;font-weight:600;letter-spacing:0.01em;">' +
-  cardDot(CARD_TONES.warning, 6) + '<span>待确认 · 尚未执行</span></div>';
+  cardDot(CARD_TONES.warning, 6) + '<span>' + text + '</span></div>';
 
 function cardShell(title, rows, { tone = 'neutral', lead = '', dot = false } = {}) {
   const palette = CARD_TONES[tone];
@@ -465,7 +474,8 @@ const cardChip = (text) => '<span style="padding:2px 9px;border-radius:999px;bor
   'background:rgba(139,92,246,0.11);color:var(--text-primary,#18181b);font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums;">' +
   escapeHtml(text) + '</span>';
 
-function confirmationCard(request) {
+// `problem` explains why an earlier click has no result yet; the buttons stay so it can be tried again.
+function confirmationCard(request, problem = '') {
   const kind = CONFIRM_CARDS[request.tool];
   const preview = request.preview || {};
   let detail = '';
@@ -489,11 +499,13 @@ function confirmationCard(request) {
   return cardShell(kind.title,
     '<div style="margin-top:3px;' + CARD_MUTED + '">' + escapeHtml(kind.effect) + '</div>' +
     cardTarget(request.vault.name, request.path) + detail +
+    (problem ? '<div role="status" style="margin-top:11px;font-size:12px;line-height:1.5;color:' + CARD_TONES.warning.accent + ';">' +
+      escapeHtml(problem) + '</div>' : '') +
     '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:13px;">' +
     button('ok', kind.button, 'border:1px solid ' + accent + ';background:' + accent + ';color:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.14);') +
     button('no', '取消', 'border:' + CARD_BORDER + ';background:transparent;color:var(--text-primary,#18181b);') + '</div>' +
     '<div style="margin-top:11px;padding-top:9px;border-top:' + CARD_HAIRLINE + ';' + CARD_MUTED + 'font-size:11.5px;font-variant-numeric:tabular-nums;">10 分钟内有效 · 在「' + escapeHtml(request.executionHost) + '」上执行</div>',
-    { tone: 'warning', lead: CARD_PENDING_BADGE });
+    { tone: 'warning', lead: cardWaitingBadge(problem ? '还没有结果' : '待确认 · 尚未执行') });
 }
 
 function outcomeCard(outcome) {
@@ -514,9 +526,33 @@ function outcomeCard(outcome) {
   { tone, dot: true });
 }
 
+function showConfirmationCard(callId, request, problem) {
+  return cindy.send({
+    type: 'card-update',
+    callId,
+    v: 2,
+    html: confirmationCard(request, problem),
+    height: ({ write_note: 430, canvas_ops: 330 }[request.tool] || 290) + (problem ? 50 : 0),
+  });
+}
+
+const awaitingConfirmation = (request) => ({
+  status: 'awaiting_confirmation',
+  committed: false,
+  confirmationId: request.confirmationId,
+  expiresAt: new Date(request.expiresAt).toISOString(),
+  vault: { id: request.vault.id, name: request.vault.name },
+  path: request.path,
+});
+const confirmationTarget = (request) =>
+  CONFIRM_CARDS[request.tool].title + ' 知识库「' + request.vault.name + '」中的 ' + request.path;
+
 // Returns { asked: true } once the tool result is sent, or the checked target when nothing needs asking.
 async function askForConfirmation(callId, tool, args) {
-  const res = await callWorker('request_confirmation', { tool, args, cardCallId: callId }, callId);
+  // Cindy drops cards sent for a call from another computer: that conversation is not on this one. The
+  // request waits here, and the plugin over there shows the card (show_remote_confirmation).
+  const elsewhere = callsFromElsewhere.has(callId);
+  const res = await callWorker('request_confirmation', { tool, args, cardCallId: elsewhere ? REMOTE_CARD : callId }, callId);
   if (!res.ok) {
     const { code, msg: errText } = extractWorkerError(res, '无法核验目标路径。');
     await sendToolError(callId, errText, code);
@@ -524,27 +560,108 @@ async function askForConfirmation(callId, tool, args) {
   }
   const request = res.result;
   if (!request.required) return { asked: false, vault: request.vault.id, path: request.path };
-  await cindy.send({
-    type: 'card-update',
-    callId,
-    v: 2,
-    html: confirmationCard(request),
-    height: { write_note: 430, canvas_ops: 330 }[tool] || 290,
-  });
-  const kind = CONFIRM_CARDS[tool];
+  if (elsewhere) {
+    await sendSuccess(callId,
+      '尚未执行，确认卡片也还没有显示（' + confirmationTarget(request) + '）。' +
+      '请立即用 ghost_call 调用当前电脑上的 Obsidian 知识库插件（不要传 device）：工具 show_remote_confirmation，' +
+      '参数 device 填这次调用所用的设备 ID，confirmationId=' + request.confirmationId + '。它会在当前对话里放出确认卡片，10 分钟内有效。' +
+      '不要重复调用本工具。如果当前电脑没有这个工具，请告诉用户在两台电脑上都启用同一来源的插件 1.4.7 或更新版本，' +
+      '或到「' + request.executionHost + '」上操作。',
+      { ...awaitingConfirmation(request), cardShown: false });
+    return { asked: true };
+  }
+  await showConfirmationCard(callId, request);
   await sendSuccess(callId,
-    '尚未执行。对话里已放出确认卡片（' + kind.title + ' 知识库「' + request.vault.name + '」中的 ' + request.path + '）。' +
+    '尚未执行。对话里已放出确认卡片（' + confirmationTarget(request) + '）。' +
     '请让用户在正在使用的设备上点卡片里的按钮，10 分钟内有效。不要重复调用本工具，也不要替用户操作卡片。' +
     '用户说点过之后，用 confirmation_status 核对结果：confirmationId=' + request.confirmationId,
-    {
-      status: 'awaiting_confirmation',
-      committed: false,
-      confirmationId: request.confirmationId,
-      expiresAt: new Date(request.expiresAt).toISOString(),
-      vault: { id: request.vault.id, name: request.vault.name },
-      path: request.path,
-    });
+    awaitingConfirmation(request));
   return { asked: true };
+}
+
+// ---- Confirming here what a call from this conversation asked another computer to do ------------
+// That computer keeps the request and runs it, at most once. This one shows the card and passes the click on
+// over the same-account device channel. Requests made on that computer itself have a card of their own there
+// and are bound to it, so nothing but a call from elsewhere can be confirmed this way.
+const REMOTE_CARD = 'another-computer';
+const remoteCards = new Map();
+
+async function remoteConfirmation(peer, id, decision) {
+  const { confirmation } = await exchange(peer, { op: 'confirmation', id, decision });
+  if (!isPlainObject(confirmation) || !Object.hasOwn(CONFIRMATION_STATE_TEXT, confirmation.state) ||
+      (confirmation.state === 'pending' && (!Object.hasOwn(CONFIRM_CARDS, confirmation.tool) || !isPlainObject(confirmation.vault)))) {
+    throw remoteError('SYNC_RESULT_UNKNOWN');
+  }
+  return confirmation;
+}
+
+async function serveConfirmation({ id, decision }, settings) {
+  const response = await cindy.node.request({
+    method: decision === undefined ? 'pending_confirmation' : 'resolve_confirmation',
+    params: { confirmationId: id, decision, cardCallId: REMOTE_CARD, settings: asOtherComputer(settings) },
+    timeoutMs: 28000,
+  });
+  if (response?.ok) return { confirmation: response.result };
+  const error = response?.data?.errorCode;
+  return { error: error || 'SYNC_RESULT_UNKNOWN', rejected: Boolean(error) };
+}
+
+async function showRemoteConfirmation(callId, { device, confirmationId }) {
+  if (callsFromElsewhere.has(callId)) {
+    await sendToolError(callId, '确认卡片只能由当前对话所在电脑上的插件显示。请不带 device 重新调用本工具。', 'CARD_UNAVAILABLE');
+    return;
+  }
+  if (typeof device !== 'string' || !peerPattern.test(device) || typeof confirmationId !== 'string' || !/^[a-f0-9]{32}$/.test(confirmationId)) {
+    await sendToolError(callId, '请传入原调用所用的设备 ID 和它返回的 confirmationId。', 'INVALID_PARAMS');
+    return;
+  }
+  const peer = (await onlineDevices()).peers.find((item) => item.id === device);
+  let request;
+  try {
+    if (!peer) throw remoteError('SYNC_OFFLINE', true);
+    request = await remoteConfirmation(device, confirmationId);
+  } catch (error) {
+    await sendToolError(callId, '没有放出确认卡片。' + error.message, error.code || 'REMOTE_ERROR');
+    return;
+  }
+  if (request.state !== 'pending') {
+    await sendSuccess(callId, CONFIRMATION_STATE_TEXT[request.state], { confirmationId, state: request.state });
+    return;
+  }
+  for (const [key, card] of remoteCards) if (Date.now() - card.at > 15 * 60000) remoteCards.delete(key);
+  remoteCards.set(callId, { peer: device, name: peer.name, confirmationId, request, at: Date.now() });
+  await showConfirmationCard(callId, request);
+  await sendSuccess(callId,
+    '尚未执行。对话里已放出确认卡片（' + confirmationTarget(request) + '），点击后在「' + peer.name + '」上执行。' +
+    '请让用户在正在使用的设备上点卡片里的按钮，10 分钟内有效。不要重复调用，也不要替用户操作卡片。' +
+    '用户说点过之后，用 confirmation_status 核对结果，仍要带上同一个 device：confirmationId=' + confirmationId,
+    { ...awaitingConfirmation(request), cardShown: true });
+}
+
+async function settleRemoteCard(callId, card, decision) {
+  let outcome;
+  let problem = '';
+  for (let attempt = 0; attempt < 2 && !outcome; attempt++) {
+    try {
+      outcome = await remoteConfirmation(card.peer, card.confirmationId, decision);
+    } catch (error) {
+      // An answer lost on the way back is asked for again: a request that already ran only reports its result.
+      if (error.code === 'SYNC_RESULT_UNKNOWN' && !attempt) continue;
+      problem = error.code === 'SYNC_OFFLINE' ? '「' + card.name + '」现在连接不上。' : '没有收到「' + card.name + '」的结果。';
+      break;
+    }
+  }
+  if (!outcome || outcome.state === 'executing' || outcome.state === 'pending') {
+    await showConfirmationCard(callId, card.request,
+      (problem || '「' + card.name + '」还在处理。') + '可以稍后再点一次，不会重复执行。');
+    return;
+  }
+  remoteCards.delete(callId);
+  await showOutcomeCard(callId, outcome);
+}
+
+function showOutcomeCard(callId, outcome) {
+  return cindy.send({ type: 'card-update', callId, v: 2, state: 'done', html: outcomeCard(outcome), height: 170 });
 }
 
 async function handleCardAction(msg) {
@@ -555,6 +672,11 @@ async function handleCardAction(msg) {
   if (settlingConfirmations.has(confirmationId)) return;
   settlingConfirmations.add(confirmationId);
   try {
+    const remoteCard = remoteCards.get(msg.callId);
+    if (remoteCard?.confirmationId === confirmationId) {
+      await settleRemoteCard(msg.callId, remoteCard, verb === 'ok' ? 'confirm' : 'cancel');
+      return;
+    }
     let outcome;
     let failure = '';
     try {
@@ -574,14 +696,7 @@ async function handleCardAction(msg) {
       if (outcome.state === 'pending') outcome = { ...outcome, state: 'failed', message: failure + ' 请让 Cindy 重新发起。' };
     }
     if (outcome.state === 'executing') return;
-    await cindy.send({
-      type: 'card-update',
-      callId: msg.callId,
-      v: 2,
-      state: 'done',
-      html: outcomeCard(outcome),
-      height: 170,
-    });
+    await showOutcomeCard(msg.callId, outcome);
   } finally {
     settlingConfirmations.delete(confirmationId);
   }
@@ -656,6 +771,8 @@ async function handleHostMessage(msg, send) {
   const { tool, callId } = msg;
   // session_context is minted by the host for Agent calls; _companion is only set below.
   const { session_context: sessionContext, _companion: _ignored, _actor: _ignoredActor, ...args } = isPlainObject(msg.args) ? msg.args : {};
+  // The composer's @ menu has no session either, but Cindy never forwards that tool to another computer.
+  if (msg.localWorkbench !== true && !isPlainObject(sessionContext) && tool !== 'complete_notes') callsFromElsewhere.add(callId);
 
   try {
     if (tool === 'companion_folders') {
@@ -1021,6 +1138,11 @@ async function handleHostMessage(msg, send) {
       return;
     }
 
+    if (tool === 'show_remote_confirmation') {
+      await showRemoteConfirmation(callId, args);
+      return;
+    }
+
     if (tool === 'canvas_ops') {
       const action = args.action || 'list';
       let boundVaultId = args.vault;
@@ -1093,6 +1215,8 @@ async function handleHostMessage(msg, send) {
   } catch (err) {
     await replyError(callId, err && err.message ? err.message : '插件内部执行异常。', 'INTERNAL_PLUGIN_ERROR',
       Boolean(err?.writeNotCommitted));
+  } finally {
+    callsFromElsewhere.delete(callId);
   }
 }
 // Only native sidebars may manage vault visibility or browse another device.
@@ -1162,6 +1286,7 @@ async function serveRemote(peer, frame) {
   // continuations so a signed-out or removed device cannot drain a transfer.
   if (!(await onlineDevices()).peers.some(item => item.id === peer)) return denied;
   const settings = await getSettings(true, true);
+  if (frame.op === 'confirmation') return serveConfirmation(frame, settings);
   const { token, key, index } = frame;
   if (frame.op === 'catalog' || frame.op === 'pull' || !frame.last) {
     const response = await cindy.node.request({ method: 'shared_catalog',
@@ -1234,6 +1359,7 @@ function remoteError(code, rejected = false) {
     SYNC_BUSY: '远程设备正忙，请稍后重试。',
     SYNC_TOO_LARGE: '远程数据过大，请在知识库所在电脑上操作。',
     SHARE_DENIED: '共享已关闭或已改变，请重新选择设备和知识库。',
+    VAULT_LOCAL_ONLY: '知识库已设为「仅本机可用」。',
     VAULT_READ_ONLY: '知识库所在电脑仅允许读取。',
     WRITE_OUTSIDE_ALLOWED_FOLDERS: '目标不在允许写入的目录中。',
     WRITE_CONFLICT: '远程笔记已更新，请先核对改动。',

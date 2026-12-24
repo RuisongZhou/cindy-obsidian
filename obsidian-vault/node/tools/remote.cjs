@@ -1,6 +1,7 @@
 // Private worker entry point. Only main.js can supply the peer and owner settings.
 // Never pass a peer's worker options (vault, settings, actor, etc.) through.
 const { makeError } = require('../lib/errors.cjs');
+const { sharingRules, sharingState } = require('../lib/sharing.cjs');
 const { discoverVaults } = require('../lib/vaults.cjs');
 const handlers = {
   ...require('./vault.cjs'), ...require('./notes-read.cjs'), ...require('./notes-write.cjs'),
@@ -27,46 +28,16 @@ const fields = new Map([
 // Cindy authenticates the account and peer. The identifier below is only a
 // stable route, never an authorization. Rediscover registered paths every time.
 const { createHash } = require('node:crypto');
-const { isAbsolute } = require('node:path');
-const { foldPath, isPathInsideRoot } = require('../lib/paths.cjs');
 const { vaultWritePolicy } = require('../lib/write-policy.cjs');
 
-function sharingRules(settings) {
-  const rules = settings.vault_sharing === undefined ? [] : settings.vault_sharing;
-  if (!Array.isArray(rules) || rules.some(r => !r || typeof r.path !== 'string' ||
-      !isAbsolute(r.path) || typeof r.id !== 'string' ||
-      typeof r.localOnly !== 'boolean' || typeof r.revision !== 'string')) {
-    throw makeError('SHARE_DENIED', '无法读取共享设置。');
-  }
-  return rules;
-}
-
-function sharingState(settings) {
-  const rules = sharingRules(settings);
-  const registered = discoverVaults(settings).filter(v => v.exists);
-  const privateRules = rules.filter(r => r.localOnly);
-  const roots = new Set(privateRules.map(r => foldPath(r.path)));
-  // Obsidian may keep the same registration ID when moving a vault.
-  for (const vault of registered) {
-    if (privateRules.some(r => r.id === vault.id)) roots.add(foldPath(vault.path));
-  }
-  return registered.map(vault => {
-    const path = foldPath(vault.path);
-    const localOnly = roots.has(path);
-    // A private nested vault would otherwise be visible through its parent index.
-    const blocked = [...roots].some(root => isPathInsideRoot(root, path) || isPathInsideRoot(path, root));
-    return { vault, localOnly, blocked };
-  });
-}
-
 async function local_sharing({settings}) {
-  return sharingState(settings).map(({vault, localOnly, blocked}) =>
+  return sharingState(settings, discoverVaults(settings)).map(({vault, localOnly, blocked}) =>
     ({ id: vault.id, path: vault.path, localOnly, blocked }));
 }
 
 function routes(settings, peer) {
   const rules = sharingRules(settings);
-  return sharingState(settings).filter(item => !item.localOnly && !item.blocked).map(({vault}) => {
+  return sharingState(settings, discoverVaults(settings)).filter(item => !item.localOnly && !item.blocked).map(({vault}) => {
     const rule = rules.find(r => r.path === vault.path || r.id === vault.id);
     const digest = createHash('sha256').update(JSON.stringify([peer, vault.id, vault.path, rule?.revision])).digest('hex');
     const token = [digest.slice(0,8), digest.slice(8,12), digest.slice(12,16), digest.slice(16,20), digest.slice(20,32)].join('-');

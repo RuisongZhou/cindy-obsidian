@@ -69,6 +69,17 @@
     "delete_note": {
       "description": "指定した Markdown ノートを完全削除せず、安全にボールトのゴミ箱（.trash）へ移動します。すぐには実行されません。会話に確認カードを表示して confirmationId を返し、ユーザーが使用中の端末でクリックした後に移動します（10 分間有効）。再実行せず、confirmation_status で結果を確認してください。"
     },
+    "show_remote_confirmation": {
+      "description": "別のパソコンで確認待ちの操作のカードを、この会話に表示します。device を指定してそのパソコンの本プラグインを呼び出し、ゴミ箱への移動・全文上書き・ボード全体の置き換えが awaiting_confirmation かつ cardShown=false を返したら、すぐにこのパソコンの本ツールを device なしで呼び出してください。ユーザーがクリックすると、そのパソコンで実行されます。両方のパソコンがオンラインで、同じ配布元のバージョン 1.4.7 以降が必要です。",
+      "parameters": {
+        "/properties/device": {
+          "description": "元の呼び出しで使ったデバイス ID（ghost_call の device）。"
+        },
+        "/properties/confirmationId": {
+          "description": "元の呼び出しが返した confirmationId。"
+        }
+      }
+    },
     "confirmation_status": {
       "description": "確認カードの結果を読み取ります。削除や上書きが awaiting_confirmation を返した後、ユーザーがクリックしたと伝えた場合や次の手順に結果が必要な場合に使用します。",
       "parameters": {

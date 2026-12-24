@@ -198,8 +198,19 @@
         }
       }
     },
+    "show_remote_confirmation": {
+      "description": "Show the card for an operation waiting on another computer in this conversation. After a call to this plugin on that computer (ghost_call with device) returned awaiting_confirmation with cardShown=false for a trash, full overwrite or board replacement, call this tool right away on this computer (no device). That computer runs the operation once the user clicks. Both computers must be online with version 1.4.7 or later of the plugin from the same source.",
+      "parameters": {
+        "/properties/device": {
+          "description": "The device ID used for the original call (the device of ghost_call)."
+        },
+        "/properties/confirmationId": {
+          "description": "The confirmationId returned by the original call."
+        }
+      }
+    },
     "confirmation_status": {
-      "description": "Read the outcome of a confirmation card. Call it after delete_note or an overwrite returned awaiting_confirmation, once the user says they clicked or the next step depends on it. state: pending, executing, done, cancelled, expired, failed (nothing ran), unconfirmed (check the file) or missing.",
+      "description": "Read the outcome of a confirmation card. Call it after delete_note or an overwrite returned awaiting_confirmation, once the user says they clicked or the next step depends on it. For an operation on another computer, pass the same device to ghost_call. state: pending, executing, done, cancelled, expired, failed (nothing ran), unconfirmed (check the file) or missing.",
       "parameters": {
         "/properties/confirmationId": {
           "description": "The confirmationId returned by the original tool."

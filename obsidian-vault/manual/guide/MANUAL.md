@@ -18,6 +18,7 @@
 | 读写或向每日日记追加时间戳记录/待办 | `daily_note` | 自动遵循 `.obsidian/daily-notes.json` 或插件设置的目录、日期格式与模板 |
 | 查未连接提及、二跳关联、全库核心枢纽或孤立笔记 | `graph_links` | 仅 `note` / `hubs` / `orphans` 三种纯图谱模式 |
 | 列出、读取、新建、合并或替换 `.canvas` 白板 | `canvas_ops` | 仅 `list` / `read` / `create` / `upsert` / `overwrite`；`overwrite` 需用户点确认卡片 |
+| 为另一台电脑上待确认的操作放出卡片 | `show_remote_confirmation` | 仅用于跨电脑调用，见第 2 节第 5 条 |
 | 在桌面端 Obsidian 应用打开文件或知识库 | `open_in_obsidian` | 库已在 Obsidian 中打开且官方 CLI 可用时用 CLI，否则精确路径 `obsidian://` URI |
 | 在 Cindy 内打开可视化交互工作台 | `open_workbench` | 用于让用户图形化浏览、保存笔记、记录日记或调整写入规则 |
 
@@ -33,6 +34,11 @@
 4. **非破坏性编辑与确认卡片**：
    - `write_note` 的追加、前置与章节编辑自动识别 ``` 与 ~~~ 代码围栏，绝不误切代码块内的 `#` 注释，并在未传 `frontmatter` 时逐字节保留原 YAML Frontmatter；
    - `write_note(mode="overwrite")`、`delete_note` 以及 `canvas_ops(action="overwrite")` 对已有文件**不会当场执行**：工具核验目标后在对话里放出确认卡片，返回 `status: "awaiting_confirmation"`、`committed: false` 和 `confirmationId`。此时要如实告诉用户“尚未执行，请在你正在用的设备上点卡片”，不要说已经完成，不要重复调用同一操作，也不要用任何方式替用户点击。用户说点过了，或后续步骤依赖结果时，调用 `confirmation_status({ confirmationId })`：只有 `state: "done"` 表示已执行；`pending` 表示还没点；`cancelled` 要尊重取消；`expired`（10 分钟）和 `failed`（例如确认期间文件被改过）没有做任何修改，需要时先征得用户同意再重新发起；`unconfirmed` 要先核对目标文件。有多个待确认操作时逐个说明。
+5. **跨电脑调用**（`ghost_call` 带 `device`，需要 Cindy 0.1.204 或更新版本）：
+   - 设为「仅本机可用」的知识库及与它重叠的目录不会列出，也不能读写，返回 `VAULT_LOCAL_ONLY`。那台电脑的默认库是私有库时，须用 `vault` 指定其他库。如实告诉用户，不要改用其他途径读取；
+   - 移入回收站、整篇覆盖和整板替换返回 `awaiting_confirmation` 且 `cardShown: false` 时，卡片还没有出现。立即在当前电脑上调用 `show_remote_confirmation({ device, confirmationId })`，这次 `ghost_call` 不带 `device`，工具参数里的 `device` 填原调用的设备 ID。用户点击后由那台电脑执行；
+   - 之后查询 `confirmation_status` 时，`ghost_call` 仍带原来的 `device`；
+   - 当前电脑没有 `show_remote_confirmation` 时，请用户在两台电脑上都启用同一来源的插件 1.4.7 或更新版本，或到知识库所在电脑上操作。
 
 ## 3. 常见多工具协作流程
 

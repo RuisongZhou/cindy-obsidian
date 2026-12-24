@@ -3,6 +3,7 @@
 const {
   createConfirmation,
   confirmationStatus,
+  pendingConfirmation,
   takeConfirmation,
   settleConfirmation,
 } = require('../confirmations.cjs');
@@ -49,6 +50,16 @@ function confirmationOutcome(result = {}) {
   return kept;
 }
 
+// What a card says about a request that is waiting for a click.
+const cardDetails = (record) => ({
+  confirmationId: record.id,
+  expiresAt: record.expiresAt,
+  tool: record.tool,
+  path: record.path,
+  executionHost: executionHostName(),
+  preview: CONFIRMABLE[record.tool].preview(record.params),
+});
+
 const handlers = {
   async request_confirmation(params = {}) {
     const spec = Object.hasOwn(CONFIRMABLE, params.tool) ? CONFIRMABLE[params.tool] : null;
@@ -65,7 +76,6 @@ const handlers = {
       return { required: false, vault: target.vault, path: target.path };
     }
     const { settings: _settings, _companion, ...rest } = args;
-    const preview = spec.preview(args);
     const record = await createConfirmation({
       tool: params.tool,
       cardCallId: params.cardCallId,
@@ -75,16 +85,19 @@ const handlers = {
       // Bound to the file the user is shown: any later change to it cancels the operation.
       params: { ...rest, vault: target.vault.id, path: target.path, expectedMtimeMs: target.mtimeMs, expectedRevision: target.revision },
     });
-    return {
-      required: true,
-      confirmationId: record.id,
-      expiresAt: record.expiresAt,
-      tool: record.tool,
-      vault: target.vault,
-      path: target.path,
-      executionHost: executionHostName(),
-      preview,
-    };
+    return { required: true, ...cardDetails(record), vault: target.vault };
+  },
+
+  // The same details again, for a card shown on the computer the request came from.
+  async pending_confirmation(params = {}) {
+    const { record, status } = await pendingConfirmation(params.confirmationId, params.cardCallId);
+    if (!record) {
+      const { cardCallId: _cardCallId, ...rest } = status;
+      return rest;
+    }
+    // The vault may have been kept to this computer since.
+    const { vault } = resolveVault({ vault: record.params.vault, settings: params.settings });
+    return { state: 'pending', ...cardDetails(record), vault: { id: vault.id, name: vault.name } };
   },
 
   // Only a click on the card reaches this: it is not exposed as a plugin tool.

@@ -69,6 +69,17 @@
     "delete_note": {
       "description": "지정한 Markdown 노트를 영구 삭제 대신 보관함 휴지통(.trash)으로 안전하게 이동합니다. 바로 실행되지 않습니다. 대화에 확인 카드를 표시하고 confirmationId를 반환하며, 사용자가 사용 중인 기기에서 클릭한 뒤에 이동합니다(10분간 유효). 다시 호출하지 말고 confirmation_status로 결과를 확인하세요."
     },
+    "show_remote_confirmation": {
+      "description": "다른 컴퓨터에서 확인을 기다리는 작업의 카드를 이 대화에 표시합니다. device를 지정해 그 컴퓨터의 이 플러그인을 호출했을 때 휴지통 이동, 전체 덮어쓰기 또는 보드 전체 교체가 awaiting_confirmation과 cardShown=false를 반환하면, 바로 이 컴퓨터의 이 도구를 device 없이 호출하세요. 사용자가 클릭하면 그 컴퓨터에서 실행됩니다. 두 컴퓨터 모두 온라인이어야 하며, 같은 출처의 1.4.7 이상 버전이 필요합니다.",
+      "parameters": {
+        "/properties/device": {
+          "description": "원래 호출에 사용한 기기 ID(ghost_call의 device)."
+        },
+        "/properties/confirmationId": {
+          "description": "원래 호출이 반환한 confirmationId."
+        }
+      }
+    },
     "confirmation_status": {
       "description": "확인 카드의 결과를 읽습니다. 삭제나 덮어쓰기가 awaiting_confirmation을 반환한 뒤, 사용자가 클릭했다고 하거나 다음 단계에 결과가 필요할 때 사용합니다.",
       "parameters": {

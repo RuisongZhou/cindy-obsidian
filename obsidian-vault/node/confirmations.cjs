@@ -122,6 +122,16 @@ async function confirmationStatus(id) {
   return { id, state: 'missing' };
 }
 
+// The request behind a card that is still to be shown, or its status once it has moved on.
+async function pendingConfirmation(id, cardCallId) {
+  assertId(id);
+  const record = await readRecord(recordFile(id, 'pending'));
+  const waiting = record && Date.now() <= record.expiresAt;
+  const status = waiting ? null : await confirmationStatus(id);
+  assertSameCard(record || status, cardCallId);
+  return waiting ? { record } : { status };
+}
+
 function assertSameCard(record, cardCallId) {
   if (record.cardCallId && record.cardCallId !== cardCallId) {
     throw confirmationError('CONFIRMATION_MISMATCH', '这个按钮不属于该确认卡片。');
@@ -161,6 +171,7 @@ module.exports = {
   CONFIRMATION_TTL_MS,
   createConfirmation,
   confirmationStatus,
+  pendingConfirmation,
   takeConfirmation,
   settleConfirmation,
 };
